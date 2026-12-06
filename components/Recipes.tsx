@@ -1,6 +1,6 @@
 
 import React, { useState, useMemo, useRef } from 'react';
-import type { Recipe, Ingredient, Packaging, AppSettings } from '../types';
+import type { Recipe, Ingredient, Packaging, AppSettings, IngredientSection, RecipeIngredient, RecipePackaging } from '../types';
 import { PlusIcon } from './icons/PlusIcon';
 import { PencilIcon } from './icons/PencilIcon';
 import { TrashIcon } from './icons/TrashIcon';
@@ -27,7 +27,132 @@ interface RecipesProps {
   type: 'recipe' | 'filling';
   onDuplicate: (recipe: Recipe) => void;
   onGeneratePurchaseOrder?: (selections: { recipe: Recipe; batches: number }[]) => void;
+  /** (Contrato E1/H4) Devolve os NOMES das receitas que usam o item. Opcional: sem ela, o modal não lista receitas. Relevante ao excluir um recheio (type='filling'). */
+  findRecipesUsing?: (itemId: string) => string[];
+  /**
+   * (M3) Lista de recheios, necessária para verificar os ingredientes DENTRO dos
+   * recheios usados por uma receita. Opcional: sem ela, o status só verifica os
+   * itens diretos da receita (comportamento anterior). O App deve passar
+   * `fillings={fillings}` no modo type='recipe' para a verificação completa.
+   */
+  fillings?: Recipe[];
 }
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === 'number' && isFinite(value);
+
+/**
+ * Valida TODOS os itens de um arquivo JSON de receitas/recheios (H15).
+ * Retorna null quando o arquivo é válido, ou uma mensagem de erro clara
+ * indicando o item (posição e nome, quando houver) e o campo problemático.
+ * Um único item malformado rejeita o arquivo inteiro, em vez de salvar e quebrar a página.
+ */
+export const validateImportedRecipes = (parsedData: unknown): string | null => {
+  if (!Array.isArray(parsedData)) {
+    return 'O arquivo deve conter uma lista de receitas.';
+  }
+  for (let i = 0; i < parsedData.length; i++) {
+    const item: unknown = parsedData[i];
+    const label = `Item ${i + 1}`;
+    if (typeof item !== 'object' || item === null) {
+      return `${label}: não é uma receita válida.`;
+    }
+    const recipe = item as Partial<Recipe>;
+    const nameLabel = isNonEmptyString(recipe.name) ? `"${recipe.name}"` : `(posição ${i + 1})`;
+    if (!isNonEmptyString(recipe.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
+    if (!isNonEmptyString(recipe.name)) return `${label}: campo "name" ausente ou inválido.`;
+    if (!Array.isArray(recipe.ingredientSections)) return `${label} "${recipe.name}": campo "ingredientSections" ausente ou inválido (deve ser uma lista de seções).`;
+    for (let s = 0; s < recipe.ingredientSections.length; s++) {
+      const section: unknown = recipe.ingredientSections[s];
+      if (typeof section !== 'object' || section === null) {
+        return `${label} "${recipe.name}": seção ${s + 1} não é válida.`;
+      }
+      const sec = section as Partial<IngredientSection>;
+      if (!isNonEmptyString(sec.id)) return `${label} "${recipe.name}": seção ${s + 1} sem "id".`;
+      if (!Array.isArray(sec.ingredients)) return `${label} "${recipe.name}": seção ${s + 1} sem "ingredients" (deve ser uma lista).`;
+      for (let j = 0; j < sec.ingredients.length; j++) {
+        const ri: unknown = sec.ingredients[j];
+        if (typeof ri !== 'object' || ri === null) {
+          return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} não é válido.`;
+        }
+        const r = ri as Partial<RecipeIngredient>;
+        if (!isNonEmptyString(r.id)) return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} sem "id".`;
+        if (!isNonEmptyString(r.ingredientId)) return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} sem "ingredientId".`;
+        if (!isFiniteNumber(r.amount)) return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} sem "amount" válido.`;
+      }
+    }
+    if (!Array.isArray(recipe.packaging)) return `${label} "${recipe.name}": campo "packaging" ausente ou inválido (deve ser uma lista).`;
+    for (let j = 0; j < recipe.packaging.length; j++) {
+      const rp: unknown = recipe.packaging[j];
+      if (typeof rp !== 'object' || rp === null) {
+        return `${label} "${recipe.name}": embalagem ${j + 1} não é válida.`;
+      }
+      const p = rp as Partial<RecipePackaging>;
+      if (!isNonEmptyString(p.id)) return `${label} "${recipe.name}": embalagem ${j + 1} sem "id".`;
+      if (!isNonEmptyString(p.packagingId)) return `${label} "${recipe.name}": embalagem ${j + 1} sem "packagingId".`;
+      if (!isFiniteNumber(p.amount)) return `${label} "${recipe.name}": embalagem ${j + 1} sem "amount" válido.`;
+    }
+    if (!isFiniteNumber(recipe.yieldAmount)) return `${label} "${recipe.name}": campo "yieldAmount" ausente ou inválido.`;
+    if (!isNonEmptyString(recipe.yieldUnit)) return `${label} "${recipe.name}": campo "yieldUnit" ausente ou inválido.`;
+    // Campos numéricos de custo: se presentes, devem ser números (ausência não derruba a página, pois o cálculo usa 0 como padrão).
+    for (const field of ['laborMinutes', 'energyUsageMinutes', 'gasUsageMinutes', 'evaporationPercentage'] as const) {
+      if (recipe[field] !== undefined && !isFiniteNumber(recipe[field])) {
+        return `${label} "${recipe.name}": campo "${field}" inválido.`;
+      }
+    }
+  }
+  return null;
+};
+
+/**
+ * (M3) Verifica se uma receita referencia itens excluídos — incluindo os
+ * ingredientes DENTRO dos recheios que ela usa.
+ *
+ * Recheios entram na receita como ingredientes sintéticos com id `filling-<id do recheio>`
+ * (ver App.tsx `ingredientsWithFillings`). Sem olhar dentro do recheio, a receita
+ * mostraria "ok" mesmo com o custo errado por causa de um item excluído lá dentro.
+ *
+ * @param recipe Receita a verificar.
+ * @param ingredients Lista de ingredientes disponíveis (no modo 'recipe', inclui os
+ *   recheios como ingredientes sintéticos `filling-<id>`).
+ * @param fillings Lista de recheios (opcional). Sem ela, só os itens diretos são verificados.
+ */
+export const recipeHasMissingItems = (
+  recipe: Recipe,
+  ingredients: Ingredient[],
+  fillings?: Recipe[],
+): { missing: boolean; missingInFilling: boolean } => {
+  let missing = false;
+  let missingInFilling = false;
+
+  recipe.ingredientSections?.forEach(section =>
+    section.ingredients.forEach(recipeIng => {
+      const found = ingredients.find(ing => ing.id === recipeIng.ingredientId);
+      if (!found) {
+        missing = true;
+        return;
+      }
+      // Recheio usado como ingrediente: verificar os ingredientes dentro dele.
+      if (recipeIng.ingredientId.startsWith('filling-') && fillings) {
+        const fillingId = recipeIng.ingredientId.slice('filling-'.length);
+        const filling = fillings.find(f => f.id === fillingId);
+        if (!filling) {
+          missing = true;
+          return;
+        }
+        const fillingHasMissing = filling.ingredientSections?.some(fSection =>
+          fSection.ingredients.some(fIng => !ingredients.find(ing => ing.id === fIng.ingredientId))
+        );
+        if (fillingHasMissing) missingInFilling = true;
+      }
+    })
+  );
+
+  return { missing, missingInFilling };
+};
 
 export const Recipes: React.FC<RecipesProps> = ({
   recipes,
@@ -42,6 +167,8 @@ export const Recipes: React.FC<RecipesProps> = ({
   type,
   onDuplicate,
   onGeneratePurchaseOrder,
+  findRecipesUsing,
+  fillings,
 }) => {
     const [searchTerm, setSearchTerm] = useState('');
     const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -65,26 +192,27 @@ export const Recipes: React.FC<RecipesProps> = ({
     const recipesWithStatus = useMemo(() => {
         return recipes.map(recipe => {
             const calculated = calculateCosts(recipe, ingredients, packagingItems, settings, type);
-            const hasMissingIngredient = recipe.ingredientSections?.some(section =>
-                section.ingredients.some(
-                    recipeIng => !ingredients.find(ing => ing.id === recipeIng.ingredientId)
-                )
-            );
-            const hasMissingPackaging = recipe.packaging.some(
+            // (M3) Além dos itens diretos, verifica os ingredientes DENTRO dos
+            // recheios usados pela receita (requer a prop `fillings`).
+            const { missing: hasMissingIngredient, missingInFilling: hasMissingInFilling } =
+                recipeHasMissingItems(recipe, ingredients, fillings);
+            const hasMissingPackaging = recipe.packaging?.some(
                 recipePkg => !packagingItems.find(pkg => pkg.id === recipePkg.packagingId)
-            );
+            ) ?? false;
             
             let status: 'ok' | 'warning' | 'error' = 'ok';
             let statusMessage = '';
             
-            if (hasMissingIngredient || hasMissingPackaging) {
+            if (hasMissingIngredient || hasMissingPackaging || hasMissingInFilling) {
                 status = 'warning';
-                statusMessage = 'Contém itens excluídos. O custo pode estar incorreto.';
+                statusMessage = hasMissingInFilling
+                    ? 'Contém itens excluídos dentro de um recheio usado. O custo pode estar incorreto.'
+                    : 'Contém itens excluídos. O custo pode estar incorreto.';
             }
 
             return { ...recipe, ...calculated, status, statusMessage };
         });
-    }, [recipes, ingredients, packagingItems, settings, type]);
+    }, [recipes, ingredients, packagingItems, settings, type, fillings]);
 
     const filteredRecipes = useMemo(() => {
         return recipesWithStatus.filter(recipe => {
@@ -100,6 +228,17 @@ export const Recipes: React.FC<RecipesProps> = ({
             setRecipeToDelete(null);
         }
     };
+
+    // (H4) Receitas que usam o item a excluir, via prop do App (contrato E1). Defensivo:
+    // sem a prop, lista vazia. Relevante ao excluir um recheio usado por receitas.
+    const recipesUsingItemToDelete = useMemo(() => {
+        if (!recipeToDelete || !findRecipesUsing) return [];
+        try {
+            return findRecipesUsing(recipeToDelete.id) ?? [];
+        } catch {
+            return [];
+        }
+    }, [recipeToDelete, findRecipesUsing]);
     
     const handleExport = () => {
         const dataStr = JSON.stringify(recipes, null, 2);
@@ -129,8 +268,11 @@ export const Recipes: React.FC<RecipesProps> = ({
                 if (typeof text !== 'string') throw new Error("File content is not a string.");
                 const parsedData = JSON.parse(text);
                 
-                if (!Array.isArray(parsedData) || (parsedData.length > 0 && (!parsedData[0].id || !parsedData[0].name || !parsedData[0].ingredientSections))) {
-                    throw new Error("Formato de arquivo inválido.");
+                // Validação total (H15): TODOS os itens são verificados; qualquer item
+                // malformado rejeita o arquivo inteiro com mensagem clara.
+                const validationError = validateImportedRecipes(parsedData);
+                if (validationError) {
+                    throw new Error(`Formato de arquivo inválido. ${validationError}`);
                 }
                 
                 setDataToImport(parsedData as Recipe[]);
@@ -371,8 +513,8 @@ export const Recipes: React.FC<RecipesProps> = ({
                                           <span className="font-mono font-semibold text-brand-text dark:text-gray-200">{formatCurrency(recipe.totalCost)}</span>
                                       </div>
                                       <div className="flex justify-between">
-                                          <span className="font-bold text-green-600 dark:text-green-400">Preço / Kg:</span>
-                                          <span className="font-mono font-bold text-lg text-green-600 dark:text-green-400">{formatCurrency(recipe.pricePerKg)}</span>
+                                          <span className="font-bold text-green-600 dark:text-green-400">{(recipe.yieldUnit?.toLowerCase().includes('ml') || recipe.yieldUnit?.toLowerCase() === 'l') ? 'Preço / Litro:' : 'Preço / Kg:'}</span>
+                                          <span className="font-mono font-bold text-lg text-green-600 dark:text-green-400">{(recipe.yieldUnit?.toLowerCase().includes('g') || recipe.yieldUnit?.toLowerCase().includes('kg')) ? formatCurrency(recipe.pricePerKg) : (recipe.yieldUnit?.toLowerCase().includes('ml') || recipe.yieldUnit?.toLowerCase() === 'l') ? formatCurrency(recipe.pricePerLiter) : '—'}</span>
                                       </div>
                                     </>
                                   )}
@@ -451,7 +593,7 @@ export const Recipes: React.FC<RecipesProps> = ({
     <ConfirmModal
         isOpen={!!recipeToDelete}
         title="Confirmar Exclusão"
-        message={`Tem certeza que deseja excluir "${recipeToDelete?.name || ''}"? Esta ação não pode ser desfeita.`}
+        message={`Tem certeza que deseja excluir "${recipeToDelete?.name || ''}"? Esta ação não pode ser desfeita.${recipesUsingItemToDelete.length > 0 ? ` Atenção: usado nas receitas: ${recipesUsingItemToDelete.join(', ')}. Excluir pode deixar o custo dessas receitas incorreto.` : ''}`}
         onConfirm={confirmDelete}
         onCancel={() => setRecipeToDelete(null)}
     />

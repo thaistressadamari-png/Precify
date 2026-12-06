@@ -3,9 +3,10 @@ import type { Recipe, Ingredient, Packaging, AppSettings } from '../types';
 import { ArrowLeftIcon } from './icons/ArrowLeftIcon';
 import { PencilIcon } from './icons/PencilIcon';
 import { TrashIcon } from './icons/TrashIcon';
-import { calculateCosts, convertToBaseUnitAmount } from './costCalculator';
+import { calculateCosts, assessRecipeIngredientCost, getPackagingLineCost } from './costCalculator';
 import { formatCurrency } from './utils';
 import { DocumentArrowDownIcon } from './icons/DocumentArrowDownIcon';
+import { ExclamationTriangleIcon } from './icons/ExclamationTriangleIcon';
 import { ConfirmModal } from './ConfirmModal';
 import { ClipboardListIcon } from './icons/ClipboardListIcon';
 
@@ -14,6 +15,16 @@ declare global {
     html2pdf: any;
   }
 }
+
+/** Escapa texto interpolado no HTML do PDF (L13): evita quebrar o layout e injeção de HTML. */
+const escapeHtml = (value: string | number | undefined | null): string => {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+};
 
 interface RecipeDetailsProps {
   recipe: Recipe;
@@ -138,19 +149,19 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
     const pathVerticalLineEndY = pathH - (180.04 - 165.78);
 
     let ingredientesHtml = '';
-    recipe.ingredientSections.forEach(section => {
-      if (recipe.ingredientSections.length > 1 || section.name !== "Ingredientes") {
-        ingredientesHtml += `<div style="font-family: Antonio, sans-serif; font-weight: 600; font-size: 14px; margin-top: 8px; margin-bottom: 4px;">${section.name}</div>`;
+    (recipe.ingredientSections ?? []).forEach(section => {
+      if ((recipe.ingredientSections ?? []).length > 1 || section.name !== "Ingredientes") {
+        ingredientesHtml += `<div style="font-family: Antonio, sans-serif; font-weight: 600; font-size: 14px; margin-top: 8px; margin-bottom: 4px;">${escapeHtml(section.name)}</div>`;
       }
-      section.ingredients.forEach(ing => {
+      (section.ingredients ?? []).forEach(ing => {
         const ingData = ingredients.find(i => i.id === ing.ingredientId);
-        ingredientesHtml += `<div>• ${ing.amount}${ing.unit} ${ingData ? ingData.name : 'Ingrediente Excluído'}</div>`;
+        ingredientesHtml += `<div>• ${escapeHtml(ing.amount)}${escapeHtml(ing.unit)} ${ingData ? escapeHtml(ingData.name) : 'Ingrediente Excluído'}</div>`;
       });
     });
 
-    const preparoHtml = type === 'recipe' && hasPreparationMethod ? recipe.preparationMethod!.map(step => `<div>• ${step}</div>`).join('') : '';
+    const preparoHtml = type === 'recipe' && hasPreparationMethod ? recipe.preparationMethod!.map(step => `<div>• ${escapeHtml(step)}</div>`).join('') : '';
     const observacoesTitle = recipe.observationsTitle || 'OBSERVAÇÕES';
-    const observacoesListHtml = type === 'recipe' && hasObservations ? recipe.observations!.map(obs => `<div>• ${obs}</div>`).join('') : '';
+    const observacoesListHtml = type === 'recipe' && hasObservations ? recipe.observations!.map(obs => `<div>• ${escapeHtml(obs)}</div>`).join('') : '';
 
     const measureElement = document.createElement('div');
     measureElement.style.position = 'absolute';
@@ -180,7 +191,7 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
     if (type === 'recipe' && hasObservations) {
         const obsContainer = document.createElement('div');
         obsContainer.style.width = '420px';
-        obsContainer.innerHTML = `<div style="text-align: center; ${titleStyle}">${observacoesTitle.toUpperCase()}</div><div style="text-align: left; ${baseStyle}">${observacoesListHtml}</div>`;
+        obsContainer.innerHTML = `<div style="text-align: center; ${titleStyle}">${escapeHtml(observacoesTitle.toUpperCase())}</div><div style="text-align: left; ${baseStyle}">${observacoesListHtml}</div>`;
         measureElement.appendChild(obsContainer);
         observationsHeight = obsContainer.clientHeight;
     }
@@ -212,7 +223,7 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
 
     const observationsHtml = (type === 'recipe' && hasObservations) ? `
         <div style="margin-top: ${cardPadding}px;">
-            <div style="text-align: center; ${titleStyle}">${observacoesTitle.toUpperCase()}</div>
+            <div style="text-align: center; ${titleStyle}">${escapeHtml(observacoesTitle.toUpperCase())}</div>
             <div style="text-align: left; ${baseStyle}">${observacoesListHtml}</div>
         </div>
     ` : '';
@@ -249,7 +260,7 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
             </div>
             
             <div style="position: absolute; left: ${bleed + centralizingOffset}px; top: 142px; width: 52px; height: ${barHeight}px; display: flex; align-items: center; justify-content: center; overflow: hidden; z-index: 5;">
-              <div style="transform: rotate(-90deg); color: white; font-size: 21px; font-family: Antonio, sans-serif; font-weight: 600; white-space: nowrap; text-align: center;">${recipe.name.toUpperCase()}</div>
+              <div style="transform: rotate(-90deg); color: white; font-size: 21px; font-family: Antonio, sans-serif; font-weight: 600; white-space: nowrap; text-align: center;">${escapeHtml(recipe.name.toUpperCase())}</div>
             </div>
             
             <div style="position: absolute; left: ${61 + bleed + centralizingOffset}px; top: ${cardTop + cardPadding}px; width: 420px; box-sizing: border-box; z-index: 3;">
@@ -342,12 +353,36 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
                         <p className="font-display text-4xl font-bold text-blue-600 dark:text-blue-400">{costBreakdown.netYieldAmount.toFixed(2)} {recipe.yieldUnit}</p>
                     </div>
                     <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700 text-center">
-                        <p className="text-sm text-green-700 dark:text-green-300">Preço por Kg</p>
-                        <p className="font-display text-4xl font-bold text-green-600 dark:text-green-400">{formatCurrency(costBreakdown.pricePerKg)}</p>
+                        <p className="text-sm text-green-700 dark:text-green-300">
+                            {(recipe.yieldUnit?.toLowerCase().includes('ml') || recipe.yieldUnit?.toLowerCase() === 'l')
+                                ? 'Preço por Litro'
+                                : 'Preço por Kg'}
+                        </p>
+                        <p className="font-display text-4xl font-bold text-green-600 dark:text-green-400">
+                            {(recipe.yieldUnit?.toLowerCase().includes('g') || recipe.yieldUnit?.toLowerCase().includes('kg'))
+                                ? formatCurrency(costBreakdown.pricePerKg)
+                                : (recipe.yieldUnit?.toLowerCase().includes('ml') || recipe.yieldUnit?.toLowerCase() === 'l')
+                                    ? formatCurrency(costBreakdown.pricePerLiter)
+                                    : '—'}
+                        </p>
                     </div>
                 </>
             )}
       </div>
+
+      {costBreakdown.warnings.length > 0 && (
+          <div className="flex items-start gap-3 p-4 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-2xl text-amber-800 dark:text-amber-200 text-sm animate-fade-in">
+              <ExclamationTriangleIcon className="w-5 h-5 flex-shrink-0 mt-0.5" />
+              <div>
+                  <p className="font-bold">Atenção</p>
+                  <ul className="list-disc list-inside mt-1 space-y-1">
+                      {costBreakdown.warnings.map((warning, index) => (
+                          <li key={index}>{warning}</li>
+                      ))}
+                  </ul>
+              </div>
+          </div>
+      )}
       
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-8 items-start">
         <div className="lg:col-span-3 bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
@@ -420,13 +455,14 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
                      <div>
                         <h3 className="font-semibold text-brand-primary dark:text-brand-secondary mb-1">Ingredientes</h3>
                         <div className="space-y-1 max-h-48 overflow-y-auto pr-2">
-                          {recipe.ingredientSections.flatMap(s => s.ingredients).map(ing => {
+                          {(recipe.ingredientSections ?? []).flatMap(s => s.ingredients ?? []).map(ing => {
                               const ingData = ingredients.find(i => i.id === ing.ingredientId);
                               if (!ingData) return <div key={ing.id} className="text-rose-500 italic text-sm">Ingrediente não encontrado</div>;
-                              const cost = (ingData.packagePrice / convertToBaseUnitAmount(ingData.packageAmount, ingData.unit)) * convertToBaseUnitAmount(ing.amount, ing.unit);
+                              // Mesma guarda do custo total (H16): linha incompatível custa R$ 0,00.
+                              const { cost, incompatible, reason } = assessRecipeIngredientCost(ing, ingData);
                               return (
                                 <div key={ing.id} className="flex justify-between text-sm">
-                                  <span className="text-brand-light-text dark:text-gray-400">{ingData.name} ({ing.amount}{ing.unit})</span>
+                                  <span className="text-brand-light-text dark:text-gray-400">{ingData.name} ({ing.amount}{ing.unit}){incompatible && <span className="block text-xs text-amber-600 dark:text-amber-400 italic">{reason}</span>}</span>
                                   <span className="font-mono text-brand-text dark:text-gray-300">{formatCurrency(cost)}</span>
                                 </div>
                               );
@@ -442,17 +478,18 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
         <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
           <h2 className="font-display text-2xl text-brand-text dark:text-rose-100 mb-4">Lista de Ingredientes</h2>
            <div className="space-y-4 max-h-96 overflow-y-auto pr-2 text-base">
-              {recipe.ingredientSections.map(section => (
+              {(recipe.ingredientSections ?? []).map(section => (
                 <div key={section.id}>
-                  {recipe.ingredientSections.length > 1 && <h3 className="font-semibold text-brand-primary dark:text-brand-secondary mb-1">{section.name}</h3>}
+                  {(recipe.ingredientSections ?? []).length > 1 && <h3 className="font-semibold text-brand-primary dark:text-brand-secondary mb-1">{section.name}</h3>}
                   <ul className="space-y-1 pl-2 border-l-2 border-rose-100 dark:border-gray-700">
-                    {section.ingredients.map(ing => {
+                    {(section.ingredients ?? []).map(ing => {
                       const ingData = ingredients.find(i => i.id === ing.ingredientId);
                       if (!ingData) return <li key={ing.id} className="text-rose-500 italic">Ingrediente não encontrado</li>;
-                       const cost = (ingData.packagePrice / convertToBaseUnitAmount(ingData.packageAmount, ingData.unit)) * convertToBaseUnitAmount(ing.amount, ing.unit);
+                       // Mesma guarda do custo total (H16): linha incompatível custa R$ 0,00.
+                       const { cost, incompatible, reason } = assessRecipeIngredientCost(ing, ingData);
                       return (
                         <li key={ing.id} className="flex justify-between">
-                            <span className="text-brand-light-text dark:text-gray-400">{ingData.name} ({ing.amount}{ing.unit})</span>
+                            <span className="text-brand-light-text dark:text-gray-400">{ingData.name} ({ing.amount}{ing.unit}){incompatible && <span className="block text-xs text-amber-600 dark:text-amber-400 italic">{reason}</span>}</span>
                             <span className="font-mono text-brand-text dark:text-gray-300">{formatCurrency(cost)}</span>
                         </li>
                       );
@@ -465,12 +502,12 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
         <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
           <h2 className="font-display text-2xl text-brand-text dark:text-rose-100 mb-4">Lista de Embalagens</h2>
           <div className="space-y-2 max-h-96 overflow-y-auto pr-2 text-base">
-              {recipe.packaging.length > 0 ? (
+              {(recipe.packaging ?? []).length > 0 ? (
                 <ul className="space-y-1">
-                    {recipe.packaging.map(pkg => {
+                    {(recipe.packaging ?? []).map(pkg => {
                         const pkgData = packagingItems.find(p => p.id === pkg.packagingId);
                         if(!pkgData) return <li key={pkg.id} className="text-rose-500 italic">Embalagem não encontrada</li>;
-                        const cost = (pkgData.price / pkgData.amount) * pkg.amount;
+                        const cost = getPackagingLineCost(pkg, pkgData);
                         return (
                             <li key={pkg.id} className="flex justify-between">
                                 <span className="text-brand-light-text dark:text-gray-400">{pkgData.name} (x{pkg.amount})</span>

@@ -1,11 +1,12 @@
 import jsQR from 'jsqr';
 import { decodeQrWithZxingFromCanvas } from './qrZxing';
+import { safeParseFloat } from '../components/utils';
 import type { Ingredient, Packaging, InvoiceReceipt, InvoicePurchaseItem, Unit, PackagingUnit } from '../types';
 
 export interface ParsedReceiptData {
   supplier: string;
   cnpj?: string;
-  date: string;
+  date?: string;
   accessKey?: string;
   nfcNumber?: string;
   series?: string;
@@ -20,11 +21,76 @@ export interface ParsedReceiptData {
     unit: string;
     unitPrice: number;
     totalPrice: number;
-    category?: 'ingredient' | 'packaging';
+    category?: 'ingredient' | 'packaging' | 'equipment';
     suggestedPackageAmount?: number;
     suggestedUnit?: Unit | PackagingUnit;
   }>;
 }
+
+// Lista canônica de palavras-chave de EMBALAGEM (M31): união da lista do
+// cliente (receiptScanner.ts) com a do servidor (server.ts /
+// api/fetch-nfce-url.ts), mais filme, cake board, papel arroz, papel, kraft e
+// fitilho. O pacote F espelha esta lista no servidor — ao alterar aqui,
+// avisar para espelhar lá. Palavras avaliadas com `includes` (substring).
+// "forma"/"forminha" ficam em EMBALAGEM por decisão da dona: na confeitaria
+// dela são moldes descartáveis (forma de panetone, forminha de docinho),
+// não equipamento.
+export const PACKAGING_KEYWORDS = [
+  'acetato', 'adesivo', 'bandeja', 'blister', 'bobina', 'caixa', 'cake board',
+  'canudo', 'cetim', 'copo', 'embalag', 'embalagem', 'etiqueta', 'filme',
+  'fita', 'fitilho', 'forma', 'forminha', 'kraft', 'laco', 'laço', 'papel',
+  'papel arroz', 'pote', 'prato', 'rolo', 'saco', 'sacola', 'tabuleiro',
+  'tag', 'tampa', 'tubete'
+];
+
+// Palavras-chave de EQUIPAMENTO (M31): utensílios e aparelhos de cozinha /
+// confeitaria. Avaliadas antes das de embalagem (não há sobreposição hoje,
+// mas equipamento é a categoria mais específica).
+export const EQUIPMENT_KEYWORDS = [
+  'batedeira', 'batedor', 'balanca', 'balança', 'cortador', 'espátula',
+  'espatula', 'forno', 'fouet', 'frigideira', 'liquidificador', 'mixer',
+  'panela', 'pincel', 'processador', 'termometro', 'termômetro'
+];
+
+// Nome da UF pelo código de 2 dígitos da chave de acesso (M12).
+export const ACCESS_KEY_UF_NAMES: Record<string, string> = {
+  '11': 'Rondônia (RO)', '12': 'Acre (AC)', '13': 'Amazonas (AM)',
+  '14': 'Roraima (RR)', '15': 'Amapá (AP)', '16': 'Tocantins (TO)',
+  '17': 'Pará (PA)', '21': 'Maranhão (MA)', '22': 'Piauí (PI)',
+  '23': 'Ceará (CE)', '24': 'Rio Grande do Norte (RN)', '25': 'Paraíba (PB)',
+  '26': 'Pernambuco (PE)', '27': 'Alagoas (AL)', '28': 'Sergipe (SE)',
+  '29': 'Bahia (BA)', '31': 'Minas Gerais (MG)', '32': 'Espírito Santo (ES)',
+  '33': 'Rio de Janeiro (RJ)', '35': 'São Paulo (SP)', '41': 'Paraná (PR)',
+  '42': 'Santa Catarina (SC)', '43': 'Rio Grande do Sul (RS)',
+  '50': 'Mato Grosso do Sul (MS)', '51': 'Mato Grosso (MT)',
+  '52': 'Goiás (GO)', '53': 'Distrito Federal (DF)'
+};
+
+// Validação mod-11 do dígito verificador da chave de acesso de 44 dígitos
+// (M12). Algoritmo padrão da SEFAZ: soma dos 43 primeiros dígitos com pesos
+// 2..9 (cíclico, da direita para a esquerda); DV = 11 - (soma % 11), e
+// DV 10 ou 11 vira 0. Retorna false para qualquer chave que não tenha 44
+// dígitos numéricos.
+export const validateAccessKeyMod11 = (accessKey: string): boolean => {
+  const clean = (accessKey || '').replace(/[\s.-]/g, '');
+  if (!/^\d{44}$/.test(clean)) return false;
+  const digits = clean.split('').map(Number);
+  let sum = 0;
+  let weight = 2;
+  for (let i = 42; i >= 0; i--) {
+    sum += digits[i] * weight;
+    weight = weight === 9 ? 2 : weight + 1;
+  }
+  let dv = 11 - (sum % 11);
+  if (dv >= 10) dv = 0;
+  return dv === digits[43];
+};
+
+// Código da UF (2 primeiros dígitos) da chave de acesso, ou null.
+export const getAccessKeyUfCode = (accessKey: string): string | null => {
+  const clean = (accessKey || '').replace(/[\s.-]/g, '');
+  return /^\d{44}$/.test(clean) ? clean.substring(0, 2) : null;
+};
 
 // Fast client-side image compression to speed up OCR and network transfers from ~15MB to ~250KB
 export const compressImageForOcr = async (
@@ -232,14 +298,11 @@ export const scanQrFromImage = async (imageFileOrBase64: File | string): Promise
 };
 
 // Heuristic to detect if a product name is likely packaging vs ingredient
-export const guessCategory = (name: string): 'ingredient' | 'packaging' => {
+// vs equipment. Usa as listas canônicas exportadas acima (M31).
+export const guessCategory = (name: string): 'ingredient' | 'packaging' | 'equipment' => {
   const lower = name.toLowerCase();
-  const packagingKeywords = [
-    'embalag', 'caixa', 'sacola', 'saco', 'fita', 'laco', 'laço', 'pote', 'copo', 'tampa',
-    'prato', 'bandeja', 'tabuleiro', 'forma', 'forminha', 'papel arroz', 'acetato', 'filme',
-    'etiqueta', 'tag', 'adesivo', 'tubete', 'cake board', 'bobina', 'rolo', 'blister', 'canudo'
-  ];
-  return packagingKeywords.some(kw => lower.includes(kw)) ? 'packaging' : 'ingredient';
+  if (EQUIPMENT_KEYWORDS.some(kw => lower.includes(kw))) return 'equipment';
+  return PACKAGING_KEYWORDS.some(kw => lower.includes(kw)) ? 'packaging' : 'ingredient';
 };
 
 // Smart unit and package amount extractor (e.g. "NATA FRIMESA 300G" -> 300g, "LEITE CONDENSADO 395G" -> 395g, "FARINHA TRIGO 1KG" -> 1kg)
@@ -262,7 +325,7 @@ export const guessPackageSpecs = (
 
   // 1. Grams matched in title (e.g. 200g, 300g, 395g, 500g)
   if (gramMatch) {
-    const val = parseFloat(gramMatch[1].replace(',', '.'));
+    const val = safeParseFloat(gramMatch[1]);
     if (!isNaN(val) && val > 0) {
       return {
         amount: val,
@@ -274,7 +337,7 @@ export const guessPackageSpecs = (
 
   // 2. Kg matched in title (e.g. 1kg, 5kg, 0.5kg)
   if (kgMatch) {
-    const val = parseFloat(kgMatch[1].replace(',', '.'));
+    const val = safeParseFloat(kgMatch[1]);
     if (!isNaN(val) && val > 0) {
       return {
         amount: val,
@@ -286,7 +349,7 @@ export const guessPackageSpecs = (
 
   // 3. ML matched in title (e.g. 200ml, 900ml)
   if (mlMatch) {
-    const val = parseFloat(mlMatch[1].replace(',', '.'));
+    const val = safeParseFloat(mlMatch[1]);
     if (!isNaN(val) && val > 0) {
       return {
         amount: val,
@@ -298,7 +361,7 @@ export const guessPackageSpecs = (
 
   // 4. Liters matched in title (e.g. 1l, 2l, 5l)
   if (lMatch) {
-    const val = parseFloat(lMatch[1].replace(',', '.'));
+    const val = safeParseFloat(lMatch[1]);
     if (!isNaN(val) && val > 0) {
       return {
         amount: val,
@@ -375,14 +438,12 @@ export const parseNfceQrCode = (qrCodeString: string): Partial<ParsedReceiptData
 
   if (accessKeyMatch) {
     result.accessKey = accessKeyMatch[1] || accessKeyMatch[0];
-    
+
     // Parse key parts (UF: 2, AAMM: 4, CNPJ: 14, Mod: 2, Serie: 3, Num: 9, Tipo: 1, Cod: 8, DV: 1)
     if (result.accessKey && result.accessKey.length === 44) {
-      const yearMonth = result.accessKey.substring(2, 6); // e.g. 2608 -> 2026-08
-      const year = '20' + yearMonth.substring(0, 2);
-      const month = yearMonth.substring(2, 4);
-      result.date = `${year}-${month}-01`;
-      
+      // M13: a chave só traz ano/mês — NÃO derivar a data como dia 01, que
+      // é uma data inventada. Sem data de emissão conhecida, a data fica
+      // indefinida e quem chama decide o padrão (a revisão usa o dia atual).
       const rawCnpj = result.accessKey.substring(6, 20);
       result.cnpj = rawCnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, "$1.$2.$3/$4-$5");
       result.series = result.accessKey.substring(22, 25);
@@ -390,20 +451,15 @@ export const parseNfceQrCode = (qrCodeString: string): Partial<ParsedReceiptData
     }
   }
 
-  // Extract total amount if pipe-delimited SEFAZ standard format (p=chave|2|1|1|total_hex_or_dec...)
-  const pipeParts = qrCodeString.split('|');
-  if (pipeParts.length >= 5) {
-    const possibleTotal = parseFloat(pipeParts[4]?.replace(',', '.'));
-    if (!isNaN(possibleTotal) && possibleTotal > 0) {
-      result.totalAmount = possibleTotal;
-    }
-  }
+  // L20: no formato pipe da SEFAZ (p=chave|2|1|1|hash) o 5º segmento é o
+  // HASH de validação, não o total — nunca usá-lo como totalAmount.
+  // O total só vem do parâmetro de consulta (?vNF= / ?total= / ?valor=).
 
   // Check query parameter total (ex: &vNF=24.04 or &total=24.04)
   const vnfMatch = qrCodeString.match(/[?&](?:vNF|total|valor)=([0-9.,]+)/i);
   if (vnfMatch && !result.totalAmount) {
-    const vnf = parseFloat(vnfMatch[1].replace(',', '.'));
-    if (!isNaN(vnf)) result.totalAmount = vnf;
+    const vnf = safeParseFloat(vnfMatch[1]);
+    if (vnf > 0) result.totalAmount = vnf;
   }
 
   result.supplier = "Cupom Fiscal NFC-e";
@@ -433,7 +489,7 @@ export const parseNfeXml = (xmlText: string): ParsedReceiptData => {
   
   const vNF = xmlDoc.querySelector("total > ICMSTot > vNF")?.textContent || 
               xmlDoc.querySelector("vNF")?.textContent || "0";
-  const totalAmount = parseFloat(vNF) || 0;
+  const totalAmount = safeParseFloat(vNF);
 
   const tPagMap: Record<string, string> = {
     '01': 'Dinheiro',
@@ -458,10 +514,10 @@ export const parseNfeXml = (xmlText: string): ParsedReceiptData => {
     const rawName = det.querySelector("prod > xProd")?.textContent || "Item sem descrição";
     const code = det.querySelector("prod > cProd")?.textContent || 
                  det.querySelector("prod > cEAN")?.textContent || "";
-    const qCom = parseFloat(det.querySelector("prod > qCom")?.textContent || "1") || 1;
+    const qCom = safeParseFloat(det.querySelector("prod > qCom")?.textContent || "1") || 1;
     const uCom = det.querySelector("prod > uCom")?.textContent || "UN";
-    const vUnCom = parseFloat(det.querySelector("prod > vUnCom")?.textContent || "0") || 0;
-    const vProd = parseFloat(det.querySelector("prod > vProd")?.textContent || "0") || (qCom * vUnCom);
+    const vUnCom = safeParseFloat(det.querySelector("prod > vUnCom")?.textContent || "0");
+    const vProd = safeParseFloat(det.querySelector("prod > vProd")?.textContent || "0") || (qCom * vUnCom);
 
     const category = guessCategory(rawName);
     const specs = guessPackageSpecs(rawName, uCom, qCom, vUnCom, vProd);
@@ -592,7 +648,10 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
   let cnpj: string | undefined;
   let totalAmount = 0;
   let accessKey: string | undefined;
-  let date: string = new Date().toISOString().substring(0, 10);
+  // M13: sem linha "Emissão:" a data fica indefinida — não forçar dia 01 a
+  // partir da chave (a chave só traz ano/mês) e não assumir "hoje". Quem
+  // chama decide o padrão (a revisão usa o dia atual, local).
+  let date: string | undefined;
   let nfcNumber: string | undefined;
   let series: string | undefined;
   let paymentMethod = 'Não informado';
@@ -604,8 +663,6 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
   if (keyMatch) {
     accessKey = (keyMatch[1] || keyMatch[0]).replace(/[\s.-]/g, '');
     if (accessKey.length === 44) {
-      const yearMonth = accessKey.substring(2, 6);
-      date = `20${yearMonth.substring(0, 2)}-${yearMonth.substring(2, 4)}-01`;
       const rawCnpj = accessKey.substring(6, 20);
       cnpj = rawCnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
       series = accessKey.substring(22, 25);
@@ -667,17 +724,17 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
         }
       }
 
-      const quantity = parseFloat(itemDetailsMatch[1].replace(',', '.')) || 1;
+      const quantity = safeParseFloat(itemDetailsMatch[1]) || 1;
       const unit = itemDetailsMatch[2] || 'UN';
-      const unitPrice = parseFloat(itemDetailsMatch[3].replace(',', '.')) || 0;
+      const unitPrice = safeParseFloat(itemDetailsMatch[3]);
 
-      let totalPrice = itemDetailsMatch[4] ? parseFloat(itemDetailsMatch[4].replace(',', '.')) : 0;
+      let totalPrice = itemDetailsMatch[4] ? safeParseFloat(itemDetailsMatch[4]) : 0;
 
       // If totalPrice was on the next line (e.g. line i+1 is "5,39")
       if (!totalPrice && i + 1 < lines.length) {
         const nextLineVal = lines[i + 1].trim();
         if (/^[\d.,]+$/.test(nextLineVal)) {
-          totalPrice = parseFloat(nextLineVal.replace(',', '.')) || 0;
+          totalPrice = safeParseFloat(nextLineVal);
         }
       }
 
@@ -705,10 +762,10 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
     const genericTableMatch = line.match(/^([A-Za-z0-9\s/._-]+?)\s+([\d.,]+)\s+(KG|G|UN|UND|L|ML|CX|PCT|ROLO|M)\s+X?\s*([\d.,]+)\s+([\d.,]+)$/i);
     if (!itemDetailsMatch && genericTableMatch) {
       const rawName = genericTableMatch[1].trim();
-      const quantity = parseFloat(genericTableMatch[2].replace(',', '.')) || 1;
+      const quantity = safeParseFloat(genericTableMatch[2]) || 1;
       const unit = genericTableMatch[3];
-      const unitPrice = parseFloat(genericTableMatch[4].replace(',', '.')) || 0;
-      const totalPrice = parseFloat(genericTableMatch[5].replace(',', '.')) || quantity * unitPrice;
+      const unitPrice = safeParseFloat(genericTableMatch[4]);
+      const totalPrice = safeParseFloat(genericTableMatch[5]) || quantity * unitPrice;
 
       const category = guessCategory(rawName);
       const specs = guessPackageSpecs(rawName, unit, quantity, unitPrice, totalPrice);
@@ -726,9 +783,15 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
     }
 
     // Check payment & total
-    const totalMatch = line.match(/(?:Valor\s+a\s+pagar|Valor\s+Total|Total\s+R\$|TOTAL)\s*R?\$?:?\s*([\d.,]+)/i);
+    // M4: "Vl. Total:" é o total de UM item (linha de detalhe), nunca o
+    // total do cupom — o regex de total do cupom não pode casar com ele.
+    // Sem essa guarda, o total do cupom virava o total do primeiro item.
+    const isItemTotalLine = /Vl\.\s*Total/i.test(line);
+    const totalMatch = !isItemTotalLine
+      ? line.match(/(?:Valor\s+a\s+pagar|Valor\s+Total|Total\s+R\$|TOTAL)\s*R?\$?:?\s*([\d.,]+)/i)
+      : null;
     if (totalMatch && !totalAmount) {
-      totalAmount = parseFloat(totalMatch[1].replace(',', '.')) || 0;
+      totalAmount = safeParseFloat(totalMatch[1]);
     }
     const payMatch = line.match(/Forma\s+de\s+pagamento:?\s*([A-Za-zÀ-ÿ\s]+)/i);
     if (payMatch) {
@@ -753,45 +816,90 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
   };
 };
 
-// Automatic Fuzzy Matching to link with existing ingredients or packaging
+// Unidades e palavras que não diferenciam produtos — removidas na
+// tokenização dos DOIS lados (L29). Números e cores/tamanhos NÃO são
+// descartados: são justamente o que diferencia as variantes (H1).
+const FIND_MATCH_DROP_TOKENS = new Set([
+  'kg', 'g', 'gr', 'grama', 'gramas', 'ml', 'l', 'lt', 'litro', 'litros',
+  'un', 'und', 'unid', 'unidade', 'unidades', 'pct', 'cx', 'm', 'mm', 'cm',
+  'mx', 'x'
+]);
+const FIND_MATCH_STOPWORDS = new Set([
+  'de', 'do', 'da', 'dos', 'das', 'e', 'com', 'para', 'a', 'o', 'em', 'no', 'na'
+]);
+
+// Tokeniza um nome de produto da mesma forma nos dois lados da comparação:
+// minúsculas, sem acento, números separados das letras ("300g" -> "300",
+// "20x29" -> "20", "29", "10mx22mm" -> "10", "22") e sem unidades /
+// stopwords. "1" sozinho é quantidade, não variante, e é mantido mas não
+// conta como discriminador (ver abaixo).
+const tokenizeProductName = (name: string): string[] => {
+  const cleaned = name
+    .toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ');
+  // Separa corridas de letras e de dígitos: "300g" -> ["300","g"].
+  const rawTokens = cleaned.match(/[a-z]+|\d+/g) || [];
+  return rawTokens.filter((tok) => {
+    if (/^\d+$/.test(tok)) return true; // números sempre ficam
+    if (tok.length === 1) return false; // letra solta ("c", "l") é ruído
+    if (FIND_MATCH_DROP_TOKENS.has(tok)) return false;
+    if (FIND_MATCH_STOPWORDS.has(tok)) return false;
+    return true;
+  });
+};
+
+// Um token do cupom casa com o cadastro por igualdade exata, ou — para
+// abreviações do cupom ("cond" -> "condensado", "venturel" -> "venturelli")
+// — por substring, só para tokens com 4+ letras.
+const tokenMatches = (rawTok: string, targetTokens: string[]): boolean => {
+  if (targetTokens.includes(rawTok)) return true;
+  if (rawTok.length < 4) return false;
+  return targetTokens.some(
+    (tt) => tt.length >= 4 && (tt.includes(rawTok) || rawTok.includes(tt))
+  );
+};
+
+// Automatic Fuzzy Matching to link with existing ingredients or packaging.
+// Regras (H1): limiar 0,8 (era 0,4); números são discriminadores fortes —
+// se o cupom traz um número que o cadastro não tem (cor 24 vs 71, saco
+// 20x29 vs 15x22), não casa de jeito nenhum; palavras que diferem
+// penalizam o escore (palavras a mais no cadastro, como marca/tamanho,
+// penalizam pouco; palavra divergente no cupom penaliza muito via recall).
 export const findBestMatch = (
   rawName: string,
   category: 'ingredient' | 'packaging',
   ingredients: Ingredient[],
   packagingList: Packaging[]
 ): { id: string; name: string; score: number } | null => {
-  const cleanRaw = rawName
-    .toLowerCase()
-    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\b(kg|g|un|und|ml|l|pct|cx|lt)\b/g, '')
-    .trim();
+  const rawTokens = tokenizeProductName(rawName);
+  if (rawTokens.length === 0) return null;
 
-  const words = cleanRaw.split(/\s+/).filter(w => w.length >= 3);
-  if (words.length === 0) return null;
+  // Números do cupom (exceto "1", que é só quantidade) têm que existir no
+  // cadastro — variante diferente não pode ser vinculada.
+  const rawNumbers = rawTokens.filter((t) => /^\d+$/.test(t) && t !== '1');
 
-  const targetList = category === 'ingredient' 
+  const targetList = category === 'ingredient'
     ? ingredients.map(i => ({ id: i.id, name: i.name }))
     : packagingList.map(p => ({ id: p.id, name: p.name }));
 
   let bestMatch: { id: string; name: string; score: number } | null = null;
 
   for (const item of targetList) {
-    const cleanTarget = item.name
-      .toLowerCase()
-      .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-      .replace(/[^a-z0-9\s]/g, " ")
-      .trim();
+    const targetTokens = tokenizeProductName(item.name);
+    if (targetTokens.length === 0) continue;
 
-    let matchedWords = 0;
-    for (const word of words) {
-      if (cleanTarget.includes(word)) {
-        matchedWords++;
-      }
-    }
+    if (rawNumbers.some((n) => !targetTokens.includes(n))) continue;
 
-    const score = words.length > 0 ? (matchedWords / words.length) : 0;
-    if (score >= 0.4 && (!bestMatch || score > bestMatch.score)) {
+    const matchedCount = rawTokens.filter((t) => tokenMatches(t, targetTokens)).length;
+    const recall = matchedCount / rawTokens.length;
+    // Palavras a mais no cadastro penalizam (0,25 x fração): marca/tamanho
+    // extra ("Moça", "395") custa pouco; palavra divergente no cupom já
+    // derruba o recall e, com o limiar 0,8, impede o vínculo errado.
+    const extraCount = targetTokens.filter((t) => !tokenMatches(t, rawTokens)).length;
+    const score = recall - 0.25 * (extraCount / targetTokens.length);
+
+    if (score >= 0.8 && (!bestMatch || score > bestMatch.score)) {
       bestMatch = { id: item.id, name: item.name, score };
     }
   }

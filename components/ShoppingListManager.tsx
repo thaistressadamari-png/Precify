@@ -226,6 +226,9 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
     const totalItemsCount = currentOrder.items.length;
     const checkedItemsCount = currentOrder.items.filter(i => i.checked).length;
     const percentDone = totalItemsCount > 0 ? Math.round((checkedItemsCount / totalItemsCount) * 100) : 0;
+    // Avisos coletados na geração da lista (itens excluídos, unidades
+    // incompatíveis etc. — ver shoppingCalculator.ts).
+    const orderWarnings: string[] = (currentOrder as unknown as { warnings?: string[] }).warnings ?? [];
 
     return (
       <div className="space-y-6 animate-fade-in print:m-0 print:p-0">
@@ -366,6 +369,18 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Avisos da geração da lista */}
+        {orderWarnings.length > 0 && (
+          <div role="alert" className="bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 rounded-2xl shadow-lg p-4 sm:p-5 text-sm text-amber-800 dark:text-amber-200">
+            <p className="font-bold mb-1">Atenção na lista — confira antes de comprar:</p>
+            <ul className="list-disc pl-5 space-y-0.5">
+              {orderWarnings.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         {/* Tabela de Itens a Comprar */}
         <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700 overflow-hidden">

@@ -14,6 +14,27 @@ interface SettingsProps {
 const inputFieldClasses = "mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary disabled:bg-gray-100 dark:disabled:bg-gray-600 disabled:cursor-not-allowed";
 const buttonClasses = "bg-brand-primary hover:bg-rose-700 text-white font-bold py-2 px-4 rounded-lg shadow-md transition-transform transform hover:scale-105 disabled:bg-rose-300 disabled:cursor-not-allowed";
 
+// L27b: validação de e-mail por regex (antes era só `includes('@')`).
+export const isValidEmail = (email: string): boolean =>
+  /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
+
+export const normalizeEmail = (email: string): string => email.trim().toLowerCase();
+
+// M14: converte o texto digitado em número válido. Aceita vírgula decimal
+// ("1,20" -> 1.2). Devolve null quando o campo está vazio ou inválido —
+// nunca 0 — para que apagar o campo não zere o valor salvo.
+export const parseSettingsNumber = (value: string): number | null => {
+  const normalized = value.trim().replace(',', '.');
+  if (normalized === '') return null;
+  const num = Number(normalized);
+  return Number.isFinite(num) ? num : null;
+};
+
+// Campos numéricos cobertos pela validação M14. O campo
+// `ingredientOutdatedDays` NÃO entra aqui: ele pertence ao PR #4.
+const NUMERIC_SETTING_FIELDS = ['laborCostPerHour', 'kwhPrice', 'gasCanisterPrice', 'taxPercentage'] as const;
+type NumericSettingField = (typeof NUMERIC_SETTING_FIELDS)[number];
+
 interface PasswordPromptModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -70,6 +91,63 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
   const [emailLoading, setEmailLoading] = useState(false);
   const [passwordLoading, setPasswordLoading] = useState(false);
 
+  // M14: os campos numéricos usam rascunho local (string) em vez de salvar a
+  // cada tecla. Assim, apagar o campo não salva 0, valores negativos não são
+  // salvos e a vírgula decimal ("1,20") não zera o valor. O valor só vai
+  // para as configurações quando é um número válido >= 0; ao sair do campo
+  // com texto vazio/inválido/negativo, o valor anterior é restaurado.
+  const [numericDrafts, setNumericDrafts] = useState<Record<NumericSettingField, string>>({
+    laborCostPerHour: String(settings.laborCostPerHour ?? ''),
+    kwhPrice: String(settings.kwhPrice ?? ''),
+    gasCanisterPrice: String(settings.gasCanisterPrice ?? ''),
+    taxPercentage: String(settings.taxPercentage ?? ''),
+  });
+  const [focusedNumericField, setFocusedNumericField] = useState<NumericSettingField | null>(null);
+  const [numericError, setNumericError] = useState('');
+
+  // Sincroniza o rascunho quando o valor salvo muda por fora (ex: recarrega
+  // dos dados), sem atrapalhar o campo que está sendo editado no momento.
+  useEffect(() => {
+    setNumericDrafts((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const key of NUMERIC_SETTING_FIELDS) {
+        if (key === focusedNumericField) continue;
+        const saved = String(settings[key] ?? '');
+        if (next[key] !== saved) {
+          next[key] = saved;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [settings, focusedNumericField]);
+
+  const handleNumericInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const { name, value } = e.target;
+    const field = name as NumericSettingField;
+    setNumericDrafts((prev) => ({ ...prev, [field]: value }));
+    setNumericError('');
+    const parsed = parseSettingsNumber(value);
+    if (parsed !== null && parsed >= 0) {
+      onUpdateSettings({ ...settings, [name]: parsed });
+    }
+  };
+
+  const handleNumericInputBlur = (e: React.FocusEvent<HTMLInputElement>) => {
+    const { name, value } = e.target;
+    const field = name as NumericSettingField;
+    setFocusedNumericField(null);
+    const parsed = parseSettingsNumber(value);
+    if (parsed === null || parsed < 0) {
+      // Valor vazio, inválido ou negativo: não salva e restaura o anterior.
+      setNumericDrafts((prev) => ({ ...prev, [field]: String(settings[field] ?? '') }));
+      if (value.trim() !== '') {
+        setNumericError('Valor inválido ou negativo não foi salvo — o valor anterior foi restaurado.');
+      }
+    }
+  };
+
   const isEmailPasswordUser = auth.currentUser?.providerData.some(
     (provider) => provider.providerId === 'password'
   );
@@ -115,7 +193,10 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
   const handleInitiateEmailChange = (e: React.FormEvent) => {
     e.preventDefault();
     if (!isEmailPasswordUser) return;
-    if (newEmail && newEmail.includes('@') && newEmail !== user.email) {
+    // L27b: validação por regex (antes era só `includes('@')`) e normalização.
+    const normalized = normalizeEmail(newEmail);
+    if (normalized && isValidEmail(normalized) && normalized !== user.email) {
+      setNewEmail(normalized);
       setShowPasswordPrompt(true);
     } else {
       alert("Por favor, insira um e-mail válido e diferente do atual.");
@@ -127,14 +208,19 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
       alert("Senha ou e-mail inválido.");
       return;
     }
+    const normalizedEmail = normalizeEmail(newEmail);
+    if (!isValidEmail(normalizedEmail)) {
+      alert("Por favor, insira um e-mail válido.");
+      return;
+    }
     setEmailLoading(true);
     try {
       const credential = EmailAuthProvider.credential(auth.currentUser.email!, password);
       await reauthenticateWithCredential(auth.currentUser, credential);
-      
-      await verifyBeforeUpdateEmail(auth.currentUser, newEmail);
-      
-      alert("E-mail de verificação enviado para " + newEmail + ". Verifique sua caixa de SPAM para acessar o link e confirmar a alteração.");
+
+      await verifyBeforeUpdateEmail(auth.currentUser, normalizedEmail);
+
+      alert("E-mail de verificação enviado para " + normalizedEmail + ". Verifique sua caixa de SPAM para acessar o link e confirmar a alteração.");
       setShowPasswordPrompt(false);
       setNewEmail('');
 
@@ -208,23 +294,26 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             <div>
                 <label htmlFor="laborCostPerHour" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Custo da Hora de Trabalho (R$/h)</label>
-                <input type="number" name="laborCostPerHour" id="laborCostPerHour" value={settings.laborCostPerHour || ''} onChange={handleSettingsInputChange} className={inputFieldClasses} placeholder="15,00" step="0.01" min="0"/>
+                <input type="text" inputMode="decimal" name="laborCostPerHour" id="laborCostPerHour" value={numericDrafts.laborCostPerHour} onChange={handleNumericInputChange} onBlur={handleNumericInputBlur} onFocus={() => setFocusedNumericField('laborCostPerHour')} className={inputFieldClasses} placeholder="15,00" />
+                <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Recalcula o custo de <strong>todas as receitas</strong> automaticamente ao alterar aqui.</p>
             </div>
              <div>
                 <label htmlFor="kwhPrice" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Custo do kWh de Energia (R$)</label>
-                <input type="number" name="kwhPrice" id="kwhPrice" value={settings.kwhPrice || ''} onChange={handleSettingsInputChange} className={inputFieldClasses} placeholder="1,20" step="0.01" min="0"/>
+                <input type="text" inputMode="decimal" name="kwhPrice" id="kwhPrice" value={numericDrafts.kwhPrice} onChange={handleNumericInputChange} onBlur={handleNumericInputBlur} onFocus={() => setFocusedNumericField('kwhPrice')} className={inputFieldClasses} placeholder="1,20" />
+                <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Recalcula o custo de <strong>todas as receitas</strong> automaticamente ao alterar aqui.</p>
             </div>
              <div>
                 <label htmlFor="gasCanisterPrice" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Preço do Botijão de Gás (13kg, R$)</label>
-                <input type="number" name="gasCanisterPrice" id="gasCanisterPrice" value={settings.gasCanisterPrice || ''} onChange={handleSettingsInputChange} className={inputFieldClasses} placeholder="120,00" step="0.01" min="0"/>
-                 <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Baseado em ~60h de uso.</p>
+                <input type="text" inputMode="decimal" name="gasCanisterPrice" id="gasCanisterPrice" value={numericDrafts.gasCanisterPrice} onChange={handleNumericInputChange} onBlur={handleNumericInputBlur} onFocus={() => setFocusedNumericField('gasCanisterPrice')} className={inputFieldClasses} placeholder="120,00" />
+                 <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Baseado em ~60h de uso. Recalcula o custo de <strong>todas as receitas</strong> automaticamente ao alterar aqui.</p>
             </div>
             <div>
                 <label htmlFor="taxPercentage" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Imposto (%)</label>
-                <input type="number" name="taxPercentage" id="taxPercentage" value={settings.taxPercentage || ''} onChange={handleSettingsInputChange} className={inputFieldClasses} placeholder="8" step="0.01" min="0"/>
-                <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Alíquota de imposto (ex: SIMPLES Nacional) que incide sobre o PREÇO DE VENDA FINAL.</p>
+                <input type="text" inputMode="decimal" name="taxPercentage" id="taxPercentage" value={numericDrafts.taxPercentage} onChange={handleNumericInputChange} onBlur={handleNumericInputBlur} onFocus={() => setFocusedNumericField('taxPercentage')} className={inputFieldClasses} placeholder="8" />
+                <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Alíquota de imposto (ex: SIMPLES Nacional) que incide sobre o PREÇO DE VENDA FINAL. Este valor é <strong>copiado para cada receita no momento da criação</strong> — alterar aqui NÃO muda o imposto das receitas já criadas.</p>
             </div>
         </div>
+        {numericError && <p className="text-sm text-red-600 dark:text-red-400 mt-4">{numericError}</p>}
       </div>
 
       <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">

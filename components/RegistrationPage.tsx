@@ -1,25 +1,50 @@
 
 import React, { useState, useEffect } from 'react';
-import { auth, db, googleProvider } from './firebase';
+import { auth, db, googleProvider, getConfiguredTrialDays } from './firebase';
 import { createUserWithEmailAndPassword, updateProfile, signInWithPopup } from 'firebase/auth';
 import { doc, setDoc, getDoc, Timestamp } from 'firebase/firestore';
 import { GoogleIcon } from './icons/GoogleIcon';
 import type { User, GlobalConfig } from '../types';
 import { trackEvent } from './utils';
 
+// L27a: normaliza o e-mail antes de chamar o Firebase.
+export const normalizeEmail = (email: string): string => email.trim().toLowerCase();
+
+// M19: máscara de telefone que trata fixo (10 dígitos) e celular (11 dígitos).
+// Fixo: "(11) 3333-4444" (4+4). Celular: "(11) 99999-8888" (5+4). O hífen só
+// vai após o 5º dígito quando há 11 dígitos; com 10 dígitos o agrupamento
+// é 4+4 e nenhum dígito é perdido.
+export const formatPhone = (value: string) => {
+  const digits = value.replace(/\D/g, '').slice(0, 11);
+  if (digits.length <= 2) return digits.length > 0 ? `(${digits}` : '';
+  if (digits.length <= 6) return `(${digits.slice(0, 2)}) ${digits.slice(2)}`;
+  if (digits.length <= 10) return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+};
+
+// M20: o setDoc pode falhar por instabilidade de rede — tenta até 3 vezes
+// com espera crescente antes de desistir.
+const setDocWithRetry = async (ref: Parameters<typeof setDoc>[0], data: Parameters<typeof setDoc>[1], attempts = 3): Promise<void> => {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      await setDoc(ref, data);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError;
+};
+
 interface RegistrationPageProps {
   onRegisterSuccess: (user: User) => void;
   onNavigateToLogin: () => void;
   globalConfig: GlobalConfig;
 }
-
-const formatPhone = (value: string) => {
-  return value
-    .replace(/\D/g, '')
-    .replace(/(\d{2})(\d)/, '($1) $2')
-    .replace(/(\d{5})(\d)/, '$1-$2')
-    .slice(0, 15);
-};
 
 export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSuccess, onNavigateToLogin, globalConfig }) => {
   const [formData, setFormData] = useState({
@@ -32,6 +57,8 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   useEffect(() => {
     trackEvent('view_register_page');
@@ -62,30 +89,58 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
     setLoading(true);
     trackEvent('submit_registration_form', { method: 'email' });
 
-    try {
-        const userCredential = await createUserWithEmailAndPassword(auth, formData.email, formData.password);
-        const user = userCredential.user;
+    // L27a: e-mail normalizado antes de chamar o Firebase.
+    const normalizedEmail = normalizeEmail(formData.email);
+    const fullName = formData.fullName.trim();
 
+    // Passo 1: criar a conta no Auth. Se falhar aqui, nada foi criado.
+    let user;
+    try {
+        const userCredential = await createUserWithEmailAndPassword(auth, normalizedEmail, formData.password);
+        user = userCredential.user;
+    } catch (error: any) {
+        if (error.code === 'auth/email-already-in-use') {
+            setError('Este e-mail já está em uso. Tente fazer login.');
+        } else if (error.code === 'auth/invalid-email') {
+            setError('O formato do e-mail digitado é inválido.');
+        } else if (error.code === 'auth/network-request-failed') {
+            setError('Falha de conexão. Verifique sua internet e tente novamente.');
+        } else {
+            setError('Ocorreu um erro ao criar a conta. Tente novamente.');
+        }
+        console.error(error);
+        setLoading(false);
+        return;
+    }
+
+    // Passo 2: completar o cadastro (perfil + documento). Se falhar aqui, a
+    // conta Auth JÁ existe — por isso o setDoc tem retry e, se falhar de vez,
+    // a conta é desfeita para a próxima tentativa não cair em
+    // "e-mail já em uso" sem o telefone (M20).
+    try {
         await updateProfile(user, {
-            displayName: formData.fullName,
+            displayName: fullName,
         });
 
-        const trialEndDate = new Date(Date.now() + (globalConfig.trialDays || 4) * 24 * 60 * 60 * 1000);
+        // M18: o trial é calculado com o valor da config global lida agora do
+        // Firestore, não com o padrão que pode ainda estar na prop.
+        const trialDays = await getConfiguredTrialDays(globalConfig.trialDays);
+        const trialEndDate = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000);
         const trialTimestamp = Timestamp.fromDate(trialEndDate);
 
         const userData = {
-            name: formData.fullName,
+            name: fullName,
             email: user.email,
             phone: formData.phone,
             trialEndsAt: trialTimestamp,
             hasGivenFeedback: false,
             isSubscribed: false,
         };
-        await setDoc(doc(db, "users", user.uid), userData);
-        
+        await setDocWithRetry(doc(db, "users", user.uid), userData);
+
         const fullUser: User = {
             id: user.uid,
-            name: formData.fullName,
+            name: fullName,
             email: user.email!,
             phone: formData.phone,
             trialEndsAt: trialTimestamp,
@@ -93,14 +148,22 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
             isSubscribed: false,
         };
         onRegisterSuccess(fullUser);
-
     } catch (error: any) {
-        if (error.code === 'auth/email-already-in-use') {
-            setError('Este e-mail já está em uso. Tente fazer login.');
-        } else {
-            setError('Ocorreu um erro ao criar a conta. Tente novamente.');
+        console.error('Registration completion error:', error);
+        // Desfaz a conta Auth (login recém-criado permite a exclusão) para
+        // não deixar um cadastro pela metade.
+        let rolledBack = false;
+        try {
+            await user.delete();
+            rolledBack = true;
+        } catch (deleteError) {
+            console.error('Failed to roll back Auth user after failed registration:', deleteError);
         }
-        console.error(error);
+        if (rolledBack) {
+            setError('Não foi possível concluir o cadastro. Por favor, tente novamente.');
+        } else {
+            setError('O cadastro não foi concluído e não foi possível desfazer a conta criada. Tente fazer login com este e-mail — seus dados serão completados — ou entre em contato com o suporte.');
+        }
     } finally {
         setLoading(false);
     }
@@ -110,13 +173,30 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
     setError('');
     setGoogleLoading(true);
     trackEvent('submit_registration_form', { method: 'google' });
+
+    // A autenticação e o acesso ao documento são etapas separadas: uma falha
+    // no documento não pode ser relatada como falha de cadastro.
+    let user;
     try {
       const result = await signInWithPopup(auth, googleProvider);
-      const user = result.user;
+      user = result.user;
+    } catch (error: any) {
+      if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
+        setError('Cadastro com Google cancelado.');
+      } else if (error?.code === 'auth/network-request-failed') {
+        setError('Falha de conexão. Verifique sua internet e tente novamente.');
+      } else {
+        setError('Falha ao se cadastrar com o Google. Tente novamente.');
+      }
+      console.error('Google Sign-up error:', error);
+      setGoogleLoading(false);
+      return;
+    }
 
+    try {
       const userDocRef = doc(db, "users", user.uid);
       const userDocSnap = await getDoc(userDocRef);
-      
+
       let appUser: User;
 
       if (userDocSnap.exists()) {
@@ -132,9 +212,11 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
             paymentConfirmationClicked: userData.paymentConfirmationClicked,
         };
       } else {
-        const trialEndDate = new Date(Date.now() + (globalConfig.trialDays || 4) * 24 * 60 * 60 * 1000);
+        // M18: trial calculado com a config global lida agora do Firestore.
+        const trialDays = await getConfiguredTrialDays(globalConfig.trialDays);
+        const trialEndDate = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000);
         const trialTimestamp = Timestamp.fromDate(trialEndDate);
-        
+
         const newUserDoc = {
           name: user.displayName || 'Usuário Google',
           email: user.email,
@@ -142,7 +224,9 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
           hasGivenFeedback: false,
           isSubscribed: false,
         };
-        await setDoc(userDocRef, newUserDoc);
+        // M20: retry no setDoc. Não há rollback aqui: a conta Google já
+        // existe fora do app e o login seguinte recria o documento.
+        await setDocWithRetry(userDocRef, newUserDoc);
 
         appUser = {
             id: user.uid,
@@ -156,8 +240,10 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
       onRegisterSuccess(appUser);
 
     } catch (error: any) {
-      setError('Falha ao se cadastrar com o Google. Tente novamente.');
-      console.error('Google Sign-up error:', error);
+      // O login com Google DEU CERTO; falhou a leitura/criação do documento.
+      // O app tenta criar o documento de novo no próximo login.
+      setError('Cadastro com Google realizado, mas não foi possível salvar seus dados. Tente fazer login novamente.');
+      console.error('Google Sign-up document error:', error);
     } finally {
       setGoogleLoading(false);
     }
@@ -197,8 +283,26 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
               <input type="text" name="fullName" value={formData.fullName} onChange={handleInputChange} placeholder="Nome Completo" required className={inputClasses} />
               <input type="tel" name="phone" value={formData.phone} onChange={handleInputChange} placeholder="Telefone de Contato" required className={inputClasses} />
               <input type="email" name="email" value={formData.email} onChange={handleInputChange} placeholder="E-mail" required autoComplete="email" className={inputClasses} />
-              <input type="password" name="password" value={formData.password} onChange={handleInputChange} placeholder="Senha (mínimo 6 caracteres)" required className={inputClasses} autoComplete="new-password" />
-              <input type="password" name="confirmPassword" value={formData.confirmPassword} onChange={handleInputChange} placeholder="Confirmar Senha" required className={inputClasses} autoComplete="new-password" />
+              <div className="relative">
+                <input type={showPassword ? 'text' : 'password'} name="password" value={formData.password} onChange={handleInputChange} placeholder="Senha (mínimo 6 caracteres)" required className={inputClasses + " pr-16"} autoComplete="new-password" />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(v => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-brand-primary hover:text-rose-700 dark:text-brand-secondary dark:hover:text-pink-400 focus:outline-none focus:underline"
+                >
+                  {showPassword ? 'Ocultar' : 'Mostrar'}
+                </button>
+              </div>
+              <div className="relative">
+                <input type={showConfirmPassword ? 'text' : 'password'} name="confirmPassword" value={formData.confirmPassword} onChange={handleInputChange} placeholder="Confirmar Senha" required className={inputClasses + " pr-16"} autoComplete="new-password" />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPassword(v => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-brand-primary hover:text-rose-700 dark:text-brand-secondary dark:hover:text-pink-400 focus:outline-none focus:underline"
+                >
+                  {showConfirmPassword ? 'Ocultar' : 'Mostrar'}
+                </button>
+              </div>
               
               {error && <p className="text-sm text-red-600 dark:text-red-400 text-center">{error}</p>}
 

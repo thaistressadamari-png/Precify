@@ -1,6 +1,6 @@
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import type { Ingredient } from '../types';
+import type { Ingredient, Purchase } from '../types';
 import { PlusIcon } from './icons/PlusIcon';
 import { PencilIcon } from './icons/PencilIcon';
 import { TrashIcon } from './icons/TrashIcon';
@@ -22,9 +22,61 @@ interface IngredientManagerProps {
   highlightedId: string | null;
   onHighlightComplete: () => void;
   onDuplicate: (ingredient: Ingredient) => void;
+  /** (Contrato E1/H4) Devolve os NOMES das receitas que usam o item. Opcional: sem ela, o modal não lista receitas. */
+  findRecipesUsing?: (itemId: string) => string[];
 }
 
-export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredients, onAddNew, onEdit, onDelete, onViewDetails, onImport, highlightedId, onHighlightComplete, onDuplicate }) => {
+/** Normaliza texto para busca: remove acentos e ignora maiúsculas/minúsculas (L2). Ex.: "acucar" encontra "Açúcar". */
+export const normalizeSearchText = (text: string): string =>
+  text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === 'number' && isFinite(value);
+
+/**
+ * Valida TODOS os itens de um arquivo JSON de ingredientes (H15).
+ * Retorna null quando o arquivo é válido, ou uma mensagem de erro clara
+ * indicando o item (posição e nome, quando houver) e o campo problemático.
+ * Um único item malformado rejeita o arquivo inteiro, em vez de salvar e quebrar a página.
+ */
+export const validateImportedIngredients = (parsedData: unknown): string | null => {
+  if (!Array.isArray(parsedData)) {
+    return 'O arquivo deve conter uma lista de ingredientes.';
+  }
+  for (let i = 0; i < parsedData.length; i++) {
+    const item: unknown = parsedData[i];
+    const label = `Item ${i + 1}`;
+    if (typeof item !== 'object' || item === null) {
+      return `${label}: não é um ingrediente válido.`;
+    }
+    const ing = item as Partial<Ingredient> & { history?: unknown };
+    const nameLabel = isNonEmptyString(ing.name) ? `"${ing.name}"` : `(posição ${i + 1})`;
+    if (!isNonEmptyString(ing.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
+    if (!isNonEmptyString(ing.name)) return `${label}: campo "name" ausente ou inválido.`;
+    if (!isFiniteNumber(ing.packagePrice)) return `${label} "${ing.name}": campo "packagePrice" ausente ou inválido.`;
+    if (!isFiniteNumber(ing.packageAmount)) return `${label} "${ing.name}": campo "packageAmount" ausente ou inválido.`;
+    if (!isNonEmptyString(ing.unit)) return `${label} "${ing.name}": campo "unit" ausente ou inválido.`;
+    if (!Array.isArray(ing.history)) return `${label} "${ing.name}": campo "history" ausente ou inválido (deve ser uma lista de compras).`;
+    for (let j = 0; j < ing.history.length; j++) {
+      const purchase: unknown = ing.history[j];
+      if (typeof purchase !== 'object' || purchase === null) {
+        return `${label} "${ing.name}": compra ${j + 1} do histórico não é válida.`;
+      }
+      const p = purchase as Partial<Purchase>;
+      if (!isNonEmptyString(p.id)) return `${label} "${ing.name}": compra ${j + 1} sem "id".`;
+      if (!isNonEmptyString(p.date)) return `${label} "${ing.name}": compra ${j + 1} sem "date".`;
+      if (!isFiniteNumber(p.packagePrice)) return `${label} "${ing.name}": compra ${j + 1} sem "packagePrice" válido.`;
+      if (!isFiniteNumber(p.packageAmount)) return `${label} "${ing.name}": compra ${j + 1} sem "packageAmount" válido.`;
+      if (!isNonEmptyString(p.unit)) return `${label} "${ing.name}": compra ${j + 1} sem "unit".`;
+    }
+  }
+  return null;
+};
+
+export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredients, onAddNew, onEdit, onDelete, onViewDetails, onImport, highlightedId, onHighlightComplete, onDuplicate, findRecipesUsing }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [ingredientIdToDelete, setIngredientIdToDelete] = useState<string | null>(null);
   const [dataToImport, setDataToImport] = useState<Ingredient[] | null>(null);
@@ -57,8 +109,9 @@ export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredient
   };
   
   const filteredIngredients = useMemo(() => {
-    return ingredients.filter(ingredient => 
-      ingredient.name.toLowerCase().includes(searchTerm.toLowerCase())
+    const term = normalizeSearchText(searchTerm);
+    return ingredients.filter(ingredient =>
+      normalizeSearchText(ingredient.name).includes(term)
     );
   }, [ingredients, searchTerm]);
   
@@ -66,6 +119,16 @@ export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredient
     if (!ingredientIdToDelete) return null;
     return ingredients.find(i => i.id === ingredientIdToDelete);
   }, [ingredientIdToDelete, ingredients]);
+
+  // (H4) Receitas que usam o ingrediente a excluir, via prop do App (contrato E1). Defensivo: sem a prop, lista vazia.
+  const recipesUsingIngredient = useMemo(() => {
+    if (!ingredientIdToDelete || !findRecipesUsing) return [];
+    try {
+      return findRecipesUsing(ingredientIdToDelete) ?? [];
+    } catch {
+      return [];
+    }
+  }, [ingredientIdToDelete, findRecipesUsing]);
 
   const handleExport = () => {
     const dataStr = JSON.stringify(ingredients, null, 2);
@@ -95,9 +158,11 @@ export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredient
             if (typeof text !== 'string') throw new Error("File content is not a string.");
             const parsedData = JSON.parse(text);
             
-            // Basic validation
-            if (!Array.isArray(parsedData) || (parsedData.length > 0 && (!parsedData[0].id || !parsedData[0].name || !parsedData[0].history))) {
-                throw new Error("Formato de arquivo inválido para ingredientes.");
+            // Validação total (H15): TODOS os itens são verificados; qualquer item
+            // malformado rejeita o arquivo inteiro com mensagem clara.
+            const validationError = validateImportedIngredients(parsedData);
+            if (validationError) {
+                throw new Error(`Formato de arquivo inválido para ingredientes. ${validationError}`);
             }
             
             setDataToImport(parsedData as Ingredient[]);
@@ -211,7 +276,7 @@ export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredient
       <ConfirmModal
         isOpen={!!ingredientIdToDelete}
         title="Confirmar Exclusão"
-        message={`Tem certeza que deseja excluir o ingrediente "${ingredientToDelete?.name || ''}"? Esta ação não pode ser desfeita.`}
+        message={`Tem certeza que deseja excluir o ingrediente "${ingredientToDelete?.name || ''}"? Esta ação não pode ser desfeita.${recipesUsingIngredient.length > 0 ? ` Atenção: usado nas receitas: ${recipesUsingIngredient.join(', ')}. Excluir pode deixar o custo dessas receitas incorreto.` : ''}`}
         onConfirm={confirmDelete}
         onCancel={() => setIngredientIdToDelete(null)}
       />

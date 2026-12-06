@@ -40,7 +40,9 @@ export const PackagingForm: React.FC<PackagingFormProps> = ({ onSave, onCancel, 
 
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        if (!packaging.name || packaging.price <= 0 || packaging.amount <= 0) {
+        // Nome só com espaços é rejeitado (trim) e salvo sem espaços nas pontas (mesmo padrão do L3 no IngredientForm).
+        const trimmedName = packaging.name.trim();
+        if (!trimmedName || packaging.price <= 0 || packaging.amount <= 0) {
             alert("Por favor, preencha nome, preço e quantidade corretamente.");
             return;
         }
@@ -48,6 +50,7 @@ export const PackagingForm: React.FC<PackagingFormProps> = ({ onSave, onCancel, 
         const packagingToSave: Packaging = {
             id: packagingToEdit?.id || new Date().toISOString() + Math.random(),
             ...packaging,
+            name: trimmedName,
         };
         onSave(packagingToSave);
     };

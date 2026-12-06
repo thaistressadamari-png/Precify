@@ -25,12 +25,89 @@ interface DashboardProps {
   onDismissAllPriceAlerts: () => void;
 }
 
+export interface MissingItemsCheckInput {
+  recipes: Recipe[];
+  fillings: Recipe[];
+  ingredients: Ingredient[];
+  packaging: Packaging[];
+  /** Ingredientes + recheios expostos como ingredientes (`filling-<id>`). */
+  ingredientsWithFillings: Ingredient[];
+}
+
+export interface MissingItemsCheckResult {
+  recipesWithMissingItems: Recipe[];
+  fillingsWithMissingItems: Recipe[];
+}
+
+/**
+ * Encontra receitas e recheios que referenciam itens excluídos.
+ *
+ * - Um recheio é "faltando" quando referencia ingrediente/embalagem excluído
+ *   ou outro recheio excluído/quebrado (checagem recursiva, com proteção
+ *   contra ciclo). Um recheio com rendimento líquido 0 NÃO é faltando: só
+ *   é tratado como faltando se ele NÃO EXISTE (L32).
+ * - Uma receita é "faltando" quando referencia ingrediente/embalagem
+ *   excluído, um recheio excluído ou um recheio quebrado (M3).
+ */
+export const findMissingItems = ({
+  recipes,
+  fillings,
+  ingredients,
+  packaging,
+  ingredientsWithFillings,
+}: MissingItemsCheckInput): MissingItemsCheckResult => {
+  const fillingHasMissingItems = (filling: Recipe, visited = new Set<string>()): boolean => {
+    if (visited.has(filling.id)) return false;
+    visited.add(filling.id);
+
+    const hasMissingIngredient = filling.ingredientSections?.some((section) =>
+      section.ingredients.some((recipeIng) => {
+        if (recipeIng.ingredientId.startsWith('filling-')) {
+          const nestedId = recipeIng.ingredientId.replace('filling-', '');
+          const nested = fillings.find((f) => f.id === nestedId);
+          // Recheio referenciado não existe, ou existe mas está quebrado.
+          return !nested || fillingHasMissingItems(nested, visited);
+        }
+        return !ingredients.find((ing) => ing.id === recipeIng.ingredientId);
+      })
+    );
+    const hasMissingPackaging = filling.packaging.some(
+      (recipePkg) => !packaging.find((pkg) => pkg.id === recipePkg.packagingId)
+    );
+    return Boolean(hasMissingIngredient || hasMissingPackaging);
+  };
+
+  const fillingsWithMissingItems = fillings.filter((f) => fillingHasMissingItems(f));
+  const brokenFillingIds = new Set(fillingsWithMissingItems.map((f) => `filling-${f.id}`));
+
+  const recipeHasMissingItems = (recipe: Recipe): boolean => {
+    const hasMissingIngredient = recipe.ingredientSections?.some((section) =>
+      section.ingredients.some((recipeIng) => {
+        // Recheio quebrado contamina a receita que o usa (M3).
+        if (brokenFillingIds.has(recipeIng.ingredientId)) return true;
+        return !ingredientsWithFillings.find((ing) => ing.id === recipeIng.ingredientId);
+      })
+    );
+    const hasMissingPackaging = recipe.packaging.some(
+      (recipePkg) => !packaging.find((pkg) => pkg.id === recipePkg.packagingId)
+    );
+    return Boolean(hasMissingIngredient || hasMissingPackaging);
+  };
+
+  const recipesWithMissingItems = recipes.filter(recipeHasMissingItems);
+  const uniqueRecipesWithMissingItems = Array.from(new Set(recipesWithMissingItems.map((r) => r.id)))
+    .map((id) => recipes.find((r) => r.id === id)!);
+
+  return { recipesWithMissingItems: uniqueRecipesWithMissingItems, fillingsWithMissingItems };
+};
+
 export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fillings, packaging, settings, setPage, onGoToEditRecipe, priceChangeAlerts, onDismissPriceAlert, onDismissAllPriceAlerts }) => {
 
   // Recheios entram no custo das receitas como ingredientes (custo total do recheio).
+  // L32: um recheio com rendimento líquido 0 NÃO é tratado como excluído —
+  // todos os recheios entram aqui; só falta o recheio que não existe.
   const buildIngredientsWithFillings = (ings: Ingredient[], pkgs: Packaging[]) => {
     const fillingsAsIngredients: Ingredient[] = fillings
-      .filter(f => calculateCosts(f, ings, pkgs, settings, 'filling').netYieldAmount > 0)
       .map(filling => {
         const costs = calculateCosts(filling, ings, pkgs, settings, 'filling');
         return {
@@ -55,30 +132,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fill
       ...calculateCosts(recipe, ingredientsWithFillings, packaging, settings, 'recipe'),
     }));
   }, [recipes, ingredientsWithFillings, packaging, settings]);
-  
-  const topProfitableRecipes = recipesWithCalculatedCosts
-    .filter(r => r.profitValue > 0)
-    .sort((a, b) => b.profitValue - a.profitValue)
-    .slice(0, 5);
-    
+
   const alerts = useMemo(() => {
-    const recipesWithMissingItems = recipes.filter(recipe => {
-        const hasMissingIngredient = recipe.ingredientSections?.some(section =>
-            section.ingredients.some(
-                recipeIng => !ingredientsWithFillings.find(ing => ing.id === recipeIng.ingredientId)
-            )
-        );
-        const hasMissingPackaging = recipe.packaging.some(
-            recipePkg => !packaging.find(pkg => pkg.id === recipePkg.packagingId)
-        );
-        return hasMissingIngredient || hasMissingPackaging;
+    const { recipesWithMissingItems, fillingsWithMissingItems } = findMissingItems({
+      recipes,
+      fillings,
+      ingredients,
+      packaging,
+      ingredientsWithFillings,
     });
 
-    const uniqueRecipesWithMissingItems = Array.from(new Set(recipesWithMissingItems.map(r => r.id)))
-        .map(id => recipes.find(r => r.id === id)!);
-
-    return { recipesWithMissingItems: uniqueRecipesWithMissingItems };
-  }, [recipes, ingredientsWithFillings, packaging]);
+    return { recipesWithMissingItems, fillingsWithMissingItems };
+  }, [recipes, fillings, ingredients, ingredientsWithFillings, packaging]);
 
   // Alertas de preço que mudou (vindos de notas fiscais importadas), não dispensados, do mais recente ao mais antigo.
   const visiblePriceAlerts = useMemo(() => {
@@ -108,6 +173,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fill
       return { alert, impacts, affectedFillings };
     });
   }, [visiblePriceAlerts, recipes, fillings, ingredients, packaging, settings, ingredientsWithFillings]);
+
+  // M2: receitas com itens faltando têm o custo subestimado (item ausente
+  // entra como custo 0) e o lucro inflado — ficam fora do Top 5.
+  const missingRecipeIds = new Set(alerts.recipesWithMissingItems.map(r => r.id));
+  const topProfitableRecipes = recipesWithCalculatedCosts
+    .filter(r => r.profitValue > 0 && !missingRecipeIds.has(r.id))
+    .sort((a, b) => b.profitValue - a.profitValue)
+    .slice(0, 5);
 
   const StatCard: React.FC<{
     icon: React.ElementType,
@@ -140,7 +213,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fill
     return <div className={cardClasses}>{cardContent}</div>;
   };
 
-  const hasAlerts = alerts.recipesWithMissingItems.length > 0 || visiblePriceAlerts.length > 0;
+  const hasAlerts = alerts.recipesWithMissingItems.length > 0 || alerts.fillingsWithMissingItems.length > 0 || visiblePriceAlerts.length > 0;
 
   const formatAlertDate = (isoDate: string) => {
     const [y, m, d] = isoDate.split('-');
@@ -216,6 +289,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fill
                                     <ExclamationTriangleIcon className="w-6 h-6 text-yellow-500 flex-shrink-0 mt-1" />
                                     <div>
                                         <button onClick={() => onGoToEditRecipe(recipe)} className="font-semibold text-brand-text dark:text-rose-100 hover:underline text-left">{recipe.name}</button>
+                                        <p className="text-sm text-brand-light-text dark:text-gray-400">
+                                            Contém ingredientes ou embalagens que foram excluídos. O cálculo do custo pode estar incorreto.
+                                        </p>
+                                    </div>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                    {alerts.fillingsWithMissingItems.length > 0 && (
+                        <ul className="space-y-3">
+                            {alerts.fillingsWithMissingItems.map(filling => (
+                                <li key={`missing-filling-${filling.id}`} className="flex items-start gap-3 p-3 bg-rose-50 dark:bg-gray-700/50 rounded-lg border border-rose-200 dark:border-gray-600">
+                                    <ExclamationTriangleIcon className="w-6 h-6 text-yellow-500 flex-shrink-0 mt-1" />
+                                    <div>
+                                        <button onClick={() => setPage('fillings')} className="font-semibold text-brand-text dark:text-rose-100 hover:underline text-left">{filling.name} (Recheio)</button>
                                         <p className="text-sm text-brand-light-text dark:text-gray-400">
                                             Contém ingredientes ou embalagens que foram excluídos. O cálculo do custo pode estar incorreto.
                                         </p>
