@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import type { Ingredient, Packaging, Equipment, Recipe, AppSettings, Page, Unit, User, GlobalConfig, InvoiceReceipt, PurchaseOrder } from './types';
+import type { Ingredient, Packaging, Equipment, Recipe, AppSettings, Page, Unit, User, GlobalConfig, InvoiceReceipt, PurchaseOrder, PriceChangeAlert } from './types';
 import { IngredientManager } from './components/IngredientManager';
 import { PackagingManager } from './components/PackagingManager';
 import { EquipmentManager } from './components/EquipmentManager';
@@ -87,6 +87,7 @@ const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
   const [receipts, setReceipts] = useState<InvoiceReceipt[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
+  const [priceChangeAlerts, setPriceChangeAlerts] = useState<PriceChangeAlert[]>([]);
   const [activeShoppingOrderId, setActiveShoppingOrderId] = useState<string | null>(null);
   
   const [view, setView] = useState<'landing' | 'login' | 'register'>('landing');
@@ -203,6 +204,7 @@ const App: React.FC = () => {
         setSettings(defaultSettings);
         setReceipts([]);
         setPurchaseOrders([]);
+        setPriceChangeAlerts([]);
         initialLoadComplete.current = false;
         setDataLoading(false);
         return;
@@ -223,6 +225,7 @@ const App: React.FC = () => {
                 setSettings(data.settings || defaultSettings);
                 setReceipts(data.receipts || []);
                 setPurchaseOrders(data.purchaseOrders || []);
+                setPriceChangeAlerts(data.priceChangeAlerts || []);
             }
             initialLoadComplete.current = true;
         } catch (error) {
@@ -267,11 +270,11 @@ const App: React.FC = () => {
   useEffect(() => {
     const handler = setTimeout(() => {
         if (userId && initialLoadComplete.current) {
-            saveData({ ingredients, packaging, equipment, recipes, fillings, settings, receipts, purchaseOrders });
+            saveData({ ingredients, packaging, equipment, recipes, fillings, settings, receipts, purchaseOrders, priceChangeAlerts });
         }
     }, 1500);
     return () => clearTimeout(handler);
-  }, [ingredients, packaging, equipment, recipes, fillings, settings, receipts, purchaseOrders, userId, saveData]);
+  }, [ingredients, packaging, equipment, recipes, fillings, settings, receipts, purchaseOrders, priceChangeAlerts, userId, saveData]);
   
   const ingredientsWithFillings = useMemo(() => {
     const fillingsAsIngredients: Ingredient[] = fillings
@@ -372,6 +375,14 @@ const App: React.FC = () => {
   };
   const handleDeleteEquipment = (equipmentId: string) => { setEquipment(prev => prev.filter(e => e.id !== equipmentId)); };
 
+  const handleDismissPriceAlert = (alertId: string) => {
+    setPriceChangeAlerts(prev => prev.map(a => a.id === alertId ? { ...a, dismissed: true } : a));
+  };
+
+  const handleDismissAllPriceAlerts = () => {
+    setPriceChangeAlerts(prev => prev.map(a => ({ ...a, dismissed: true })));
+  };
+
   const handleSaveReceipt = (receipt: InvoiceReceipt) => {
     setReceipts(prev => {
       const exists = prev.some(r => r.id === receipt.id);
@@ -390,8 +401,13 @@ const App: React.FC = () => {
     newPackaging: Packaging[],
     updatedPackaging: Packaging[],
     newEquipment?: Equipment[],
-    updatedEquipment?: Equipment[]
+    updatedEquipment?: Equipment[],
+    newPriceChangeAlerts?: PriceChangeAlert[]
   ) => {
+    if (newPriceChangeAlerts && newPriceChangeAlerts.length > 0) {
+      // Alertas de preço mudado pela nota: os mais recentes primeiro, no máximo 100 guardados.
+      setPriceChangeAlerts(prev => [...newPriceChangeAlerts, ...prev].slice(0, 100));
+    }
     if (newIngredients.length > 0 || updatedIngredients.length > 0) {
       setIngredients(prev => {
         let next = [...prev];
@@ -498,7 +514,7 @@ const App: React.FC = () => {
   const renderPage = () => {
     switch (page) {
       case 'dashboard':
-        return <Dashboard ingredients={ingredients} recipes={recipes} fillings={fillings} packaging={packaging} settings={settings} setPage={setPage} onGoToEditRecipe={handleEditRecipe} onGoToEditIngredient={handleStartAddPurchase} />;
+        return <Dashboard ingredients={ingredients} recipes={recipes} fillings={fillings} packaging={packaging} settings={settings} setPage={setPage} onGoToEditRecipe={handleEditRecipe} priceChangeAlerts={priceChangeAlerts} onDismissPriceAlert={handleDismissPriceAlert} onDismissAllPriceAlerts={handleDismissAllPriceAlerts} />;
       case 'purchases':
         return (
           <PurchasesManager

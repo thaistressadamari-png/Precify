@@ -204,7 +204,7 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
       </div>
       
       <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
-        <h2 className="font-display text-2xl text-brand-text dark:text-rose-100 mb-4">Custos, Fiscais e Alertas</h2>
+        <h2 className="font-display text-2xl text-brand-text dark:text-rose-100 mb-4">Custos e Fiscais</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             <div>
                 <label htmlFor="laborCostPerHour" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Custo da Hora de Trabalho (R$/h)</label>
@@ -223,11 +223,6 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
                 <label htmlFor="taxPercentage" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Imposto (%)</label>
                 <input type="number" name="taxPercentage" id="taxPercentage" value={settings.taxPercentage || ''} onChange={handleSettingsInputChange} className={inputFieldClasses} placeholder="8" step="0.01" min="0"/>
                 <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Alíquota de imposto (ex: SIMPLES Nacional) que incide sobre o PREÇO DE VENDA FINAL.</p>
-            </div>
-            <div>
-                <label htmlFor="ingredientOutdatedDays" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Notificar preço desatualizado (dias)</label>
-                <input type="number" name="ingredientOutdatedDays" id="ingredientOutdatedDays" value={settings.ingredientOutdatedDays || ''} onChange={handleSettingsInputChange} className={inputFieldClasses} placeholder="45" step="1" min="1"/>
-                <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Avisar se um ingrediente não for atualizado por mais de X dias.</p>
             </div>
         </div>
       </div>

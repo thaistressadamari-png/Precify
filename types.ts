@@ -142,7 +142,6 @@ export interface AppSettings {
   kwhPrice: number;
   gasCanisterPrice: number;
   taxPercentage: number;
-  ingredientOutdatedDays: number;
 }
 
 export type Page = 'dashboard' | 'purchases' | 'shopping-list' | 'ingredients' | 'packaging' | 'equipment' | 'recipes' | 'settings' | 'recipe-pricer' | 'recipe-details' | 'ingredient-form' | 'packaging-form' | 'equipment-form' | 'ingredient-details' | 'fillings' | 'filling-pricer' | 'filling-details' | 'support';
@@ -212,6 +211,34 @@ export interface PurchaseOrder {
   items: PurchaseOrderItem[];
   totalEstimatedCost: number;
   notes?: string;
+}
+
+export type PriceChangeAlertItemType = 'ingredient' | 'packaging' | 'equipment';
+
+/**
+ * Alerta gerado quando uma nota fiscal importada muda o preço de um item
+ * já cadastrado (ingrediente, embalagem ou equipamento). Só é criado quando
+ * o preço por unidade base realmente muda — preço igual não gera alerta.
+ * `dismissed` marca que a usuária já viu/dispensou o alerta no painel.
+ */
+export interface PriceChangeAlert {
+  id: string;
+  itemId: string;
+  itemName: string;
+  itemType: PriceChangeAlertItemType;
+  oldPrice: number; // preço do pacote/cadastro antes da nota
+  newPrice: number; // preço do pacote/cadastro depois da nota
+  oldPackageAmount: number;
+  newPackageAmount: number;
+  oldUnit: string;
+  newUnit: string;
+  changePercent: number; // ex.: 9.4 (alta) ou -5.9 (queda), 1 casa decimal
+  date: string; // data da compra (yyyy-mm-dd)
+  supplier: string;
+  receiptId: string;
+  nfcNumber?: string;
+  dismissed: boolean;
+  createdAt: string; // ISO
 }
 
 
