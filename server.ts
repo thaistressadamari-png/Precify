@@ -58,7 +58,15 @@ async function startServer() {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-          'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7'
+          'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+          // A SEFAZ rejeita ("Request Rejected") requisições sem cabeçalhos
+          // completos de navegação. Sem eles o servidor devolve uma página
+          // vazia e nenhum item é importado.
+          'Accept-Encoding': 'gzip, deflate, br',
+          'Sec-Fetch-Dest': 'document',
+          'Sec-Fetch-Mode': 'navigate',
+          'Sec-Fetch-Site': 'none',
+          'Upgrade-Insecure-Requests': '1'
         },
         redirect: 'follow'
       });
@@ -160,13 +168,13 @@ async function startServer() {
         const codeMatch = rowHtml.match(/<span class="RCod">[\s\S]*?\(C[oó]digo:\s*([^\)]+)\)[\s\S]*?<\/span>/i);
         const code = codeMatch ? codeMatch[1].trim() : '';
 
-        const qtdMatch = rowHtml.match(/<span class="Rqtd"><strong>Qtde\.:<\/strong>\s*([\d.,]+)<\/span>/i);
+        const qtdMatch = rowHtml.match(/<span class="Rqtd">\s*<strong>Qtde\.:<\/strong>\s*([\d.,]+)<\/span>/i);
         const quantity = qtdMatch ? parseFloat(qtdMatch[1].replace(',', '.')) : 1;
 
         const unMatch = rowHtml.match(/<span class="RUN"><strong>UN:\s*<\/strong>\s*([^<]+)<\/span>/i);
         const unit = unMatch ? unMatch[1].trim() : 'UN';
 
-        const vlUnitMatch = rowHtml.match(/<span class="RvlUnit"><strong>Vl\.\s*Unit\.:<\/strong>[\s\S]*?([0-9.,]+)<\/span>/i);
+        const vlUnitMatch = rowHtml.match(/<span class="RvlUnit">\s*<strong>Vl\.\s*Unit\.:<\/strong>[\s\S]*?([0-9.,]+)<\/span>/i);
         const unitPrice = vlUnitMatch ? parseFloat(vlUnitMatch[1].replace(',', '.')) : 0;
 
         const vlTotMatch = rowHtml.match(/<span class="valor">([^<]+)<\/span>/i);
