@@ -18,9 +18,48 @@ interface PackagingManagerProps {
   onDelete: (packagingId: string) => void;
   onImport: (newPackaging: Packaging[]) => void;
   onDuplicate: (pkg: Packaging) => void;
+  /** (Contrato E1/H4) Devolve os NOMES das receitas que usam o item. Opcional: sem ela, o modal não lista receitas. */
+  findRecipesUsing?: (itemId: string) => string[];
 }
 
-export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, onAddNew, onEdit, onDelete, onImport, onDuplicate }) => {
+/** Normaliza texto para busca: remove acentos e ignora maiúsculas/minúsculas (L2). Ex.: "acucar" encontra "Açúcar". */
+export const normalizeSearchText = (text: string): string =>
+  text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === 'number' && isFinite(value);
+
+/**
+ * Valida TODOS os itens de um arquivo JSON de embalagens (H15).
+ * Retorna null quando o arquivo é válido, ou uma mensagem de erro clara
+ * indicando o item (posição e nome, quando houver) e o campo problemático.
+ * Um único item malformado rejeita o arquivo inteiro, em vez de salvar e quebrar a página.
+ */
+export const validateImportedPackaging = (parsedData: unknown): string | null => {
+  if (!Array.isArray(parsedData)) {
+    return 'O arquivo deve conter uma lista de embalagens.';
+  }
+  for (let i = 0; i < parsedData.length; i++) {
+    const item: unknown = parsedData[i];
+    const label = `Item ${i + 1}`;
+    if (typeof item !== 'object' || item === null) {
+      return `${label}: não é uma embalagem válida.`;
+    }
+    const pkg = item as Partial<Packaging>;
+    const nameLabel = isNonEmptyString(pkg.name) ? `"${pkg.name}"` : `(posição ${i + 1})`;
+    if (!isNonEmptyString(pkg.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
+    if (!isNonEmptyString(pkg.name)) return `${label}: campo "name" ausente ou inválido.`;
+    if (!isFiniteNumber(pkg.price)) return `${label} "${pkg.name}": campo "price" ausente ou inválido.`;
+    if (!isFiniteNumber(pkg.amount)) return `${label} "${pkg.name}": campo "amount" ausente ou inválido.`;
+    if (!isNonEmptyString(pkg.unit)) return `${label} "${pkg.name}": campo "unit" ausente ou inválido.`;
+  }
+  return null;
+};
+
+export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, onAddNew, onEdit, onDelete, onImport, onDuplicate, findRecipesUsing }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [packagingIdToDelete, setPackagingIdToDelete] = useState<string | null>(null);
   const [dataToImport, setDataToImport] = useState<Packaging[] | null>(null);
@@ -38,8 +77,9 @@ export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, o
   };
 
   const filteredPackaging = useMemo(() => {
+    const term = normalizeSearchText(searchTerm);
     return packaging.filter(pkg =>
-      pkg.name.toLowerCase().includes(searchTerm.toLowerCase())
+      normalizeSearchText(pkg.name).includes(term)
     );
   }, [packaging, searchTerm]);
 
@@ -47,6 +87,16 @@ export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, o
     if (!packagingIdToDelete) return null;
     return packaging.find(i => i.id === packagingIdToDelete);
   }, [packagingIdToDelete, packaging]);
+
+  // (H4) Receitas que usam a embalagem a excluir, via prop do App (contrato E1). Defensivo: sem a prop, lista vazia.
+  const recipesUsingPackaging = useMemo(() => {
+    if (!packagingIdToDelete || !findRecipesUsing) return [];
+    try {
+      return findRecipesUsing(packagingIdToDelete) ?? [];
+    } catch {
+      return [];
+    }
+  }, [packagingIdToDelete, findRecipesUsing]);
 
   const handleExport = () => {
     const dataStr = JSON.stringify(packaging, null, 2);
@@ -76,8 +126,11 @@ export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, o
             if (typeof text !== 'string') throw new Error("File content is not a string.");
             const parsedData = JSON.parse(text);
             
-            if (!Array.isArray(parsedData) || (parsedData.length > 0 && (!parsedData[0].id || !parsedData[0].name || parsedData[0].price === undefined))) {
-                throw new Error("Formato de arquivo inválido para embalagens.");
+            // Validação total (H15): TODOS os itens são verificados; qualquer item
+            // malformado rejeita o arquivo inteiro com mensagem clara.
+            const validationError = validateImportedPackaging(parsedData);
+            if (validationError) {
+                throw new Error(`Formato de arquivo inválido para embalagens. ${validationError}`);
             }
             
             setDataToImport(parsedData as Packaging[]);
@@ -180,7 +233,7 @@ export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, o
     <ConfirmModal
         isOpen={!!packagingIdToDelete}
         title="Confirmar Exclusão"
-        message={`Tem certeza que deseja excluir a embalagem "${packagingToDelete?.name || ''}"?`}
+        message={`Tem certeza que deseja excluir a embalagem "${packagingToDelete?.name || ''}"?${recipesUsingPackaging.length > 0 ? ` Atenção: usada nas receitas: ${recipesUsingPackaging.join(', ')}. Excluir pode deixar o custo dessas receitas incorreto.` : ''}`}
         onConfirm={confirmDelete}
         onCancel={() => setPackagingIdToDelete(null)}
       />

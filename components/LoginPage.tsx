@@ -2,11 +2,29 @@
 import React, { useState, useEffect } from 'react';
 import { ArrowLeftIcon } from './icons/ArrowLeftIcon';
 import { signInWithPopup, signInWithEmailAndPassword, sendPasswordResetEmail } from 'firebase/auth';
-import { auth, googleProvider, db } from './firebase';
+import { auth, googleProvider, db, getConfiguredTrialDays } from './firebase';
 import { doc, getDoc, setDoc, Timestamp } from 'firebase/firestore';
 import { GoogleIcon } from './icons/GoogleIcon';
 import { trackEvent } from './utils';
 import type { GlobalConfig } from '../types';
+
+// L27a: normaliza o e-mail antes de chamar o Firebase.
+export const normalizeEmail = (email: string): string => email.trim().toLowerCase();
+
+// M22: mensagens específicas por causa do erro, em vez de um único
+// "E-mail ou senha inválidos" para tudo.
+const EMAIL_LOGIN_ERROR_MESSAGES: Record<string, string> = {
+  'auth/invalid-credential': 'E-mail ou senha inválidos. Tente novamente.',
+  'auth/wrong-password': 'E-mail ou senha inválidos. Tente novamente.',
+  'auth/user-not-found': 'E-mail ou senha inválidos. Tente novamente.',
+  'auth/invalid-email': 'O formato do e-mail digitado é inválido.',
+  'auth/user-disabled': 'Esta conta foi desativada. Entre em contato com o suporte.',
+  'auth/too-many-requests': 'Muitas tentativas de login. Aguarde alguns minutos e tente novamente.',
+  'auth/network-request-failed': 'Falha de conexão. Verifique sua internet e tente novamente.',
+};
+
+export const getEmailLoginErrorMessage = (code: string | undefined): string =>
+  (code && EMAIL_LOGIN_ERROR_MESSAGES[code]) || 'Ocorreu um erro ao entrar. Tente novamente.';
 
 interface LoginPageProps {
   onNavigateToLanding: () => void;
@@ -17,7 +35,9 @@ interface LoginPageProps {
 export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateToLanding, onNavigateToRegister, globalConfig }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
 
@@ -28,13 +48,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateToLanding, onNav
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setInfo('');
     setLoading(true);
     trackEvent('submit_login_form', { method: 'email' });
 
     try {
-        await signInWithEmailAndPassword(auth, email, password);
+        // L27a: e-mail normalizado antes de chamar o Firebase.
+        await signInWithEmailAndPassword(auth, normalizeEmail(email), password);
     } catch (error: any) {
-        setError('E-mail ou senha inválidos. Tente novamente.');
+        setError(getEmailLoginErrorMessage(error?.code));
         console.error(error);
     } finally {
         setLoading(false);
@@ -43,17 +65,38 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateToLanding, onNav
 
   const handleGoogleSignIn = async () => {
     setError('');
+    setInfo('');
     setGoogleLoading(true);
     trackEvent('submit_login_form', { method: 'google' });
+
+    // M21: a autenticação e o acesso ao documento são etapas separadas — uma
+    // falha no documento NÃO pode ser relatada como falha de login.
+    let user;
     try {
       const result = await signInWithPopup(auth, googleProvider);
-      const user = result.user;
+      user = result.user;
+    } catch (error: any) {
+      if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
+        setError('Login com Google cancelado.');
+      } else if (error?.code === 'auth/network-request-failed') {
+        setError('Falha de conexão. Verifique sua internet e tente novamente.');
+      } else {
+        setError('Falha ao fazer login com o Google. Tente novamente.');
+      }
+      console.error('Google Sign-in error:', error);
+      setGoogleLoading(false);
+      return;
+    }
 
+    try {
       const userDocRef = doc(db, "users", user.uid);
       const userDocSnap = await getDoc(userDocRef);
 
       if (!userDocSnap.exists()) {
-        const trialEndDate = new Date(Date.now() + (globalConfig.trialDays || 4) * 24 * 60 * 60 * 1000);
+        // M18: o trial é calculado com o valor da config global lida agora do
+        // Firestore, não com o padrão que pode ainda estar na prop.
+        const trialDays = await getConfiguredTrialDays(globalConfig.trialDays);
+        const trialEndDate = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000);
         const trialTimestamp = Timestamp.fromDate(trialEndDate);
         await setDoc(userDocRef, {
           name: user.displayName || 'Usuário Google',
@@ -64,26 +107,38 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateToLanding, onNav
         });
       }
     } catch (error: any) {
-      setError('Falha ao fazer login com o Google. Tente novamente.');
-      console.error('Google Sign-in error:', error);
+      // O login com Google DEU CERTO; o que falhou foi ler/criar o documento
+      // do usuário. O app tenta criar o documento de novo ao detectar o
+      // login — por isso a mensagem pede só para recarregar a página.
+      setError('Login com Google realizado, mas não foi possível preparar seus dados. Recarregue a página para continuar.');
+      console.error('Google Sign-in document error:', error);
     } finally {
       setGoogleLoading(false);
     }
   };
 
   const handlePasswordReset = async () => {
-    if (!email) {
+    const normalizedEmail = normalizeEmail(email);
+    if (!normalizedEmail) {
       setError('Por favor, digite seu e-mail para redefinir a senha.');
       return;
     }
     setError('');
+    setInfo('');
     setLoading(true);
     try {
-      await sendPasswordResetEmail(auth, email);
-      alert('Se o seu e-mail estiver cadastrado, você receberá um link para redefinir sua senha. Verifique sua caixa de entrada e spam.');
+      await sendPasswordResetEmail(auth, normalizedEmail);
+      // L27c: confirmação inline no lugar do alert() nativo.
+      setInfo('Se o seu e-mail estiver cadastrado, você receberá um link para redefinir sua senha. Verifique sua caixa de entrada e spam.');
     } catch (error: any) {
       console.error('Password reset error:', error);
-      setError('Ocorreu um erro ao tentar redefinir a senha. Verifique o e-mail digitado.');
+      if (error?.code === 'auth/invalid-email') {
+        setError('O formato do e-mail digitado é inválido.');
+      } else if (error?.code === 'auth/network-request-failed') {
+        setError('Falha de conexão. Verifique sua internet e tente novamente.');
+      } else {
+        setError('Ocorreu um erro ao tentar redefinir a senha. Verifique o e-mail digitado.');
+      }
     } finally {
       setLoading(false);
     }
@@ -153,20 +208,30 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateToLanding, onNav
                         Esqueceu a senha?
                     </button>
                 </div>
-                <input
-                  id="password"
-                  name="password"
-                  type="password"
-                  autoComplete="current-password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className={inputClasses + " mt-0"}
-                  placeholder="Sua senha"
-                />
+                <div className="relative">
+                  <input
+                    id="password"
+                    name="password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className={inputClasses + " mt-0 pr-16"}
+                    placeholder="Sua senha"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(v => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-brand-primary hover:text-rose-700 dark:text-brand-secondary dark:hover:text-pink-400 focus:outline-none focus:underline"
+                  >
+                    {showPassword ? 'Ocultar' : 'Mostrar'}
+                  </button>
+                </div>
               </div>
 
               {error && <p className="text-sm text-red-600 dark:text-red-400 text-center">{error}</p>}
+              {info && <p className="text-sm text-green-600 dark:text-green-400 text-center">{info}</p>}
 
               <div>
                 <button

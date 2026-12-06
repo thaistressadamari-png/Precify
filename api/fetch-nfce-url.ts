@@ -20,6 +20,235 @@ function getGeminiClient(): GoogleGenAI {
   return aiClient;
 }
 
+// ---------------------------------------------------------------------------
+// Helpers compartilhados com o servidor local (server.ts), que importa
+// destas funções para manter os dois parsers alinhados (M8).
+// ---------------------------------------------------------------------------
+
+/** Prazo máximo da consulta HTTP à SEFAZ (L25). */
+export const SEFAZ_FETCH_TIMEOUT_MS = 15000;
+
+/** Únicos domínios aceitos na consulta de NFC-e (L25 — proteção contra SSRF). */
+const SEFAZ_ALLOWED_HOSTS = new Set(['nfce.fazenda.sp.gov.br', 'www.nfce.fazenda.sp.gov.br']);
+
+/** Aceita só URLs http(s) do portal da SEFAZ-SP (com ou sem `www`). */
+export function isAllowedSefazUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return SEFAZ_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export interface SefazBlockInfo {
+  /** Página de CAPTCHA / bloqueio genérico da SEFAZ. */
+  isCaptchaOrBlocked: boolean;
+  /** Página de 244 bytes da Akamai ("The requested URL was rejected..."). */
+  isAkamaiBlocked: boolean;
+}
+
+/**
+ * Detecta páginas de bloqueio da SEFAZ (L24).
+ * A página da Akamai tem só 244 bytes e o texto "The requested URL was
+ * rejected..." — sem esse casamento ela caía no fallback Gemini com a
+ * página de erro e o aviso falava em CAPTCHA à toa.
+ */
+export function detectSefazBlock(html: string): SefazBlockInfo {
+  const isAkamaiBlocked = /The requested URL was rejected/i.test(html);
+  const isCaptchaOrBlocked =
+    /g-recaptcha|hcaptcha|recaptcha|captcha|Acesso Restrito|bloqueio|robot|Consulte mais tarde/i.test(html) ||
+    (/Consulta Publica/i.test(html) && !/Item/i.test(html));
+  return { isCaptchaOrBlocked, isAkamaiBlocked };
+}
+
+/**
+ * Classificação de item por palavras-chave (M31).
+ * Definição canônica: `services/receiptScanner.ts` (pacote A) — esta lista é
+ * um espelho dela (união das listas de cliente e servidor + extras) e deve
+ * ser mantida consistente com ela na integração. `forma`/`forminha` ficam
+ * em EMBALAGEM; `equipamento` cobre utensílios/equipamentos de cozinha.
+ */
+const EQUIPMENT_KEYWORDS = [
+  // Lista canônica espelhada de services/receiptScanner.ts (M31) — manter
+  // as duas sincronizadas na integração.
+  'batedeira', 'batedor', 'balanca', 'balança', 'cortador', 'espátula',
+  'espatula', 'forno', 'fouet', 'frigideira', 'liquidificador', 'mixer',
+  'panela', 'pincel', 'processador', 'termometro', 'termômetro'
+];
+
+const PACKAGING_KEYWORDS = [
+  // União das listas do cliente (services/receiptScanner.ts) e do servidor.
+  'embalag', 'embalagem', 'caixa', 'sacola', 'saco', 'fita', 'laco', 'laço',
+  'pote', 'copo', 'tampa', 'prato', 'bandeja', 'tabuleiro', 'forma', 'forminha',
+  'papel arroz', 'papel', 'acetato', 'filme', 'etiqueta', 'tag', 'adesivo',
+  'tubete', 'cake board', 'bobina', 'rolo', 'blister', 'canudo', 'kraft',
+  'cetim', 'fitilho'
+];
+
+export function guessCategory(name: string): 'ingredient' | 'packaging' | 'equipment' {
+  const lower = name.toLowerCase();
+  if (EQUIPMENT_KEYWORDS.some((k) => lower.includes(k))) return 'equipment';
+  if (PACKAGING_KEYWORDS.some((k) => lower.includes(k))) return 'packaging';
+  return 'ingredient';
+}
+
+function guessPackageSpecs(rawName: string, unit: string, quantity: number, unitPrice: number, totalPrice: number) {
+  const lower = rawName.toLowerCase();
+  const gMatch = lower.match(/(\d+[\d.,]*)\s*(?:g|gr|gramas)\b/);
+  if (gMatch) return { amount: parseFloat(gMatch[1].replace(',', '.')), unit: 'g' };
+  const kgMatch = lower.match(/(\d+[\d.,]*)\s*(?:kg|quilos)\b/);
+  if (kgMatch) return { amount: parseFloat(kgMatch[1].replace(',', '.')) * 1000, unit: 'g' };
+  const mlMatch = lower.match(/(\d+[\d.,]*)\s*(?:ml|mls)\b/);
+  if (mlMatch) return { amount: parseFloat(mlMatch[1].replace(',', '.')), unit: 'ml' };
+  const lMatch = lower.match(/(\d+[\d.,]*)\s*(?:l|litros?)\b/);
+  if (lMatch) return { amount: parseFloat(lMatch[1].replace(',', '.')) * 1000, unit: 'ml' };
+  const mMatch = lower.match(/(\d+[\d.,]*)\s*(?:m|metros)\b/);
+  if (mMatch) return { amount: parseFloat(mMatch[1].replace(',', '.')), unit: 'm' };
+  const undMatch = lower.match(/(\d+[\d.,]*)\s*(?:und|un|unid)\b/);
+  if (undMatch) return { amount: parseFloat(undMatch[1].replace(',', '.')), unit: 'un' };
+  return { amount: 1, unit: unit.toLowerCase() === 'kg' ? 'kg' : 'un' };
+}
+
+/**
+ * Data de emissão da NFC-e, SOMENTE da linha "Emissão:" (M13/L26).
+ * Sem linha de emissão, devolve '' (sem data) — nunca inventa dia 01 nem
+ * usa a primeira data qualquer do HTML (ex.: data de autorização).
+ */
+export function extractEmissionDate(html: string): string {
+  const dateMatch =
+    html.match(/Emiss[aã]o:\s*<\/strong>\s*(\d{2})\/(\d{2})\/(\d{4})/i) ||
+    html.match(/Emiss[aã]o:\s*(?:<[^>]+>\s*)?(\d{2})\/(\d{2})\/(\d{4})/i);
+  if (!dateMatch) return '';
+  return `${dateMatch[3]}-${dateMatch[2]}-${dateMatch[1]}`;
+}
+
+/** Limpa o HTML da SEFAZ preservando quebras de linha para o fallback Gemini. */
+export function cleanSefazHtml(html: string): string {
+  return html
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+    .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
+    .replace(/<\/(tr|div|p|li|h\d|table)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n/g, '\n')
+    .substring(0, 20000);
+}
+
+export interface ParsedNfceHtml {
+  supplier: string;
+  cnpj: string;
+  /** Data de emissão (YYYY-MM-DD) ou '' quando a página não a informa. */
+  date: string;
+  accessKey: string;
+  nfcNumber: string;
+  series: string;
+  totalAmount: number;
+  items: any[];
+}
+
+/**
+ * Parser regex tolerante da página de consulta pública da NFC-e (M8):
+ * aceita atributos extras nas tags e variações de aspas/espaços
+ * (ex.: `<tr id="Item + 1">`, `<tr class="x" id='Item_2'>`, spans com
+ * atributos), em vez de exigir o atributo exato.
+ */
+export function parseNfceHtml(html: string, url: string): ParsedNfceHtml {
+  let supplier = 'Fornecedor / NFC-e';
+  const topoMatch =
+    html.match(/<div[^>]*class=["']?txtTopo["']?[^>]*>([^<]+)<\/div>/i) ||
+    html.match(/<div[^>]*class=["']?txtTit["']?[^>]*>([^<]+)<\/div>/i) ||
+    html.match(/<span[^>]*class=["']?txtTopo["']?[^>]*>([^<]+)<\/span>/i);
+  if (topoMatch) {
+    supplier = topoMatch[1].trim();
+  }
+
+  let cnpj = '';
+  const cnpjMatch = html.match(/CNPJ:\s*([\d.\/-]+)/i);
+  if (cnpjMatch) {
+    cnpj = cnpjMatch[1].trim();
+  }
+
+  const date = extractEmissionDate(html);
+
+  let accessKey = '';
+  const keyMatch =
+    html.match(/<span[^>]*class=["']?chave["']?[^>]*>([^<]+)<\/span>/i) ||
+    url.match(/[?&]p=([0-9]{44})/i) ||
+    url.match(/p=([0-9]{44})/i) ||
+    url.match(/([0-9]{44})/);
+  if (keyMatch) {
+    accessKey = (keyMatch[1] || keyMatch[0]).replace(/[\s.-]/g, '');
+  }
+
+  let nfcNumber = '';
+  let series = '';
+  const numMatch = html.match(/<strong>\s*N[uú]mero:\s*<\/strong>\s*(\d+)/i) || html.match(/nNF=(\d+)/i);
+  if (numMatch) nfcNumber = numMatch[1];
+  const serMatch = html.match(/<strong>\s*S[eé]rie:\s*<\/strong>\s*(\d+)/i);
+  if (serMatch) series = serMatch[1];
+
+  let totalAmount = 0;
+  const totalMatch =
+    html.match(/<label>Valor a pagar R\$:<\/label>\s*<span[^>]*class=["']?totalNumb txtMax["']?[^>]*>([^<]+)<\/span>/i) ||
+    html.match(/<span[^>]*class=["']?totalNumb txtMax["']?[^>]*>([^<]+)<\/span>/i) ||
+    html.match(/(?:Valor\s+a\s+pagar|Valor\s+Total)\s*R?\$?:?\s*([\d.,]+)/i);
+  if (totalMatch) {
+    totalAmount = parseFloat(totalMatch[1].replace(',', '.'));
+  }
+
+  const items: any[] = [];
+  const rowRegex = /<tr[^>]*id=["']?Item\s*[\+_]?\s*\d+["']?[^>]*>([\s\S]*?)<\/tr>/gi;
+  let match;
+  while ((match = rowRegex.exec(html)) !== null) {
+    const rowHtml = match[1];
+
+    const nameMatch = rowHtml.match(/<span[^>]*class=["']?txtTit["']?[^>]*>([^<]+)<\/span>/i);
+    const rawName = nameMatch ? nameMatch[1].trim() : 'Item sem nome';
+
+    const codeMatch = rowHtml.match(/<span[^>]*class=["']?RCod["']?[^>]*>[\s\S]*?\(C[oó]digo:\s*([^\)]+)\)[\s\S]*?<\/span>/i);
+    const code = codeMatch ? codeMatch[1].trim() : '';
+
+    const qtdMatch = rowHtml.match(/<span[^>]*class=["']?Rqtd["']?[^>]*>[\s\S]*?Qtde\.:?(?:<\/strong>)?\s*([\d.,]+)<\/span>/i);
+    const quantity = qtdMatch ? parseFloat(qtdMatch[1].replace(',', '.')) : 1;
+
+    const unMatch = rowHtml.match(/<span[^>]*class=["']?RUN["']?[^>]*>[\s\S]*?UN:?\s*([^<]+)<\/span>/i);
+    const unit = unMatch ? unMatch[1].trim() : 'UN';
+
+    const vlUnitMatch = rowHtml.match(/<span[^>]*class=["']?RvlUnit["']?[^>]*>[\s\S]*?Vl\.\s*Unit\.:?[\s\S]*?([0-9.,]+)<\/span>/i);
+    const unitPrice = vlUnitMatch ? parseFloat(vlUnitMatch[1].replace(',', '.')) : 0;
+
+    const vlTotMatch = rowHtml.match(/<span[^>]*class=["']?valor["']?[^>]*>([^<]+)<\/span>/i);
+    const totalPrice = vlTotMatch ? parseFloat(vlTotMatch[1].replace(',', '.')) : quantity * unitPrice;
+
+    const category = guessCategory(rawName);
+    const specs = guessPackageSpecs(rawName, unit, quantity, unitPrice, totalPrice);
+
+    items.push({
+      rawName,
+      code,
+      quantity,
+      unit,
+      unitPrice: unitPrice > 0 ? unitPrice : quantity > 0 ? totalPrice / quantity : totalPrice,
+      totalPrice,
+      category,
+      suggestedPackageAmount: specs.amount,
+      suggestedUnit: specs.unit
+    });
+  }
+
+  return { supplier, cnpj, date, accessKey, nfcNumber, series, totalAmount, items };
+}
+
+export const CAPTCHA_WARNING =
+  'A SEFAZ do estado requer validação de CAPTCHA / robô no navegador para esta consulta. Tire uma foto do cupom impresso ou cole o texto da página da SEFAZ para carregar todos os itens.';
+export const AKAMAI_BLOCK_WARNING =
+  'A SEFAZ bloqueou a consulta automática (proteção anti-robô). Abra o link no navegador, copie o texto da página da SEFAZ e use "Colar Texto" para carregar todos os itens.';
+export const GENERIC_EMPTY_WARNING =
+  'Não foi possível extrair a lista de itens desta NFC-e. Tire uma foto do cupom impresso ou cole o texto da página da SEFAZ para carregar todos os itens.';
+
 export default async function handler(req: Request, res: Response) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Método não permitido.' });
@@ -30,9 +259,10 @@ export default async function handler(req: Request, res: Response) {
     console.log('🔍 [SEFAZ API] Nova requisição de consulta recebida.');
     console.log('🔗 [SEFAZ API] URL recebida:', url);
 
-    if (!url || typeof url !== 'string' || !url.startsWith('http')) {
+    // L25: só o portal da SEFAZ-SP — qualquer outra URL é rejeitada (SSRF).
+    if (!url || typeof url !== 'string' || !isAllowedSefazUrl(url)) {
       console.warn('⚠️ [SEFAZ API] URL inválida rejeitada:', url);
-      return res.status(400).json({ error: 'URL do cupom fiscal inválida.' });
+      return res.status(400).json({ error: 'URL do cupom fiscal inválida. Só são aceitas consultas do portal nfce.fazenda.sp.gov.br.' });
     }
 
     console.log('🌐 [SEFAZ API] Fazendo requisição HTTP para o portal da SEFAZ...');
@@ -50,10 +280,17 @@ export default async function handler(req: Request, res: Response) {
         'Sec-Fetch-Site': 'none',
         'Upgrade-Insecure-Requests': '1'
       },
-      redirect: 'follow'
+      redirect: 'follow',
+      // L25: sem timeout o fetch podia ficar pendurado indefinidamente.
+      signal: AbortSignal.timeout(SEFAZ_FETCH_TIMEOUT_MS)
     });
 
     console.log(`📡 [SEFAZ API] Resposta da SEFAZ: Status ${response.status} ${response.statusText}`);
+
+    // L25: redirecionamento para fora do domínio permitido não é aceito.
+    if (response.url && !isAllowedSefazUrl(response.url)) {
+      throw new Error('A SEFAZ redirecionou para um endereço fora do domínio permitido.');
+    }
 
     if (!response.ok) {
       throw new Error(`Falha ao acessar o portal da SEFAZ (Status HTTP ${response.status} - ${response.statusText}).`);
@@ -62,138 +299,9 @@ export default async function handler(req: Request, res: Response) {
     const html = await response.text();
     console.log(`📄 [SEFAZ API] Conteúdo HTML obtido com sucesso! Tamanho: ${html.length} caracteres.`);
 
-    // Enhanced HTML to text cleaner preserving line breaks for Gemini AI Fallback
-    const cleanText = html
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-      .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
-      .replace(/<\/(tr|div|p|li|h\d|table)>/gi, '\n')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/[ \t]+/g, ' ')
-      .replace(/\n\s*\n/g, '\n')
-      .substring(0, 20000);
-
-    function guessCategory(name: string): string {
-      const lower = name.toLowerCase();
-      const packagingKeywords = [
-        'caixa', 'fita', 'sacola', 'embalagem', 'pote', 'copo', 'prato', 'kraft',
-        'cetim', 'tampa', 'bobina', 'papel', 'fitilho', 'saco', 'etiqueta', 'forma'
-      ];
-      if (packagingKeywords.some((k) => lower.includes(k))) return 'packaging';
-      return 'ingredient';
-    }
-
-    function guessPackageSpecs(rawName: string, unit: string, quantity: number, unitPrice: number, totalPrice: number) {
-      const lower = rawName.toLowerCase();
-      const gMatch = lower.match(/(\d+[\d.,]*)\s*(?:g|gr|gramas)\b/);
-      if (gMatch) return { amount: parseFloat(gMatch[1].replace(',', '.')), unit: 'g' };
-      const kgMatch = lower.match(/(\d+[\d.,]*)\s*(?:kg|quilos)\b/);
-      if (kgMatch) return { amount: parseFloat(kgMatch[1].replace(',', '.')) * 1000, unit: 'g' };
-      const mlMatch = lower.match(/(\d+[\d.,]*)\s*(?:ml|mls)\b/);
-      if (mlMatch) return { amount: parseFloat(mlMatch[1].replace(',', '.')), unit: 'ml' };
-      const lMatch = lower.match(/(\d+[\d.,]*)\s*(?:l|litros?)\b/);
-      if (lMatch) return { amount: parseFloat(lMatch[1].replace(',', '.')) * 1000, unit: 'ml' };
-      const mMatch = lower.match(/(\d+[\d.,]*)\s*(?:m|metros)\b/);
-      if (mMatch) return { amount: parseFloat(mMatch[1].replace(',', '.')), unit: 'm' };
-      const undMatch = lower.match(/(\d+[\d.,]*)\s*(?:und|un|unid)\b/);
-      if (undMatch) return { amount: parseFloat(undMatch[1].replace(',', '.')), unit: 'un' };
-      return { amount: 1, unit: unit.toLowerCase() === 'kg' ? 'kg' : 'un' };
-    }
-
-    // Check if SEFAZ returned a CAPTCHA or blocking screen
-    const isCaptchaOrBlocked =
-      /g-recaptcha|hcaptcha|recaptcha|captcha|Acesso Restrito|bloqueio|robot|Consulte mais tarde/i.test(html) ||
-      (/Consulta Publica/i.test(html) && !/Item/i.test(html));
-
-    // Fast RegEx parser for standard SEFAZ NFC-e QR Code page (SP, PR, RS, RJ, MS, BA, etc.)
-    let supplier = 'Fornecedor / NFC-e';
-    const topoMatch =
-      html.match(/<div[^>]*class=["']?txtTopo["']?[^>]*>([^<]+)<\/div>/i) ||
-      html.match(/<div[^>]*class=["']?txtTit["']?[^>]*>([^<]+)<\/div>/i) ||
-      html.match(/<span[^>]*class=["']?txtTopo["']?[^>]*>([^<]+)<\/span>/i);
-    if (topoMatch) {
-      supplier = topoMatch[1].trim();
-    }
-
-    let cnpj = '';
-    const cnpjMatch = html.match(/CNPJ:\s*([\d.\/-]+)/i);
-    if (cnpjMatch) {
-      cnpj = cnpjMatch[1].trim();
-    }
-
-    let date = new Date().toISOString().substring(0, 10);
-    const dateMatch =
-      html.match(/Emiss[aã]o:\s*<\/strong>\s*(\d{2})\/(\d{2})\/(\d{4})/i) ||
-      html.match(/(\d{2})\/(\d{2})\/(\d{4})/);
-    if (dateMatch) {
-      date = `${dateMatch[3] || dateMatch[1]}-${dateMatch[2]}-${dateMatch[1] || dateMatch[3]}`;
-    }
-
-    let accessKey = '';
-    const keyMatch =
-      html.match(/<span[^>]*class=["']?chave["']?[^>]*>([^<]+)<\/span>/i) ||
-      url.match(/[?&]p=([0-9]{44})/i) ||
-      url.match(/p=([0-9]{44})/i) ||
-      url.match(/([0-9]{44})/);
-    if (keyMatch) {
-      accessKey = (keyMatch[1] || keyMatch[0]).replace(/[\s.-]/g, '');
-    }
-
-    let nfcNumber = '';
-    let series = '';
-    const numMatch = html.match(/<strong>\s*N[uú]mero:\s*<\/strong>\s*(\d+)/i) || html.match(/nNF=(\d+)/i);
-    if (numMatch) nfcNumber = numMatch[1];
-    const serMatch = html.match(/<strong>\s*S[eé]rie:\s*<\/strong>\s*(\d+)/i);
-    if (serMatch) series = serMatch[1];
-
-    let totalAmount = 0;
-    const totalMatch =
-      html.match(/<label>Valor a pagar R\$:<\/label>\s*<span[^>]*class=["']?totalNumb txtMax["']?[^>]*>([^<]+)<\/span>/i) ||
-      html.match(/<span[^>]*class=["']?totalNumb txtMax["']?[^>]*>([^<]+)<\/span>/i) ||
-      html.match(/(?:Valor\s+a\s+pagar|Valor\s+Total)\s*R?\$?:?\s*([\d.,]+)/i);
-    if (totalMatch) {
-      totalAmount = parseFloat(totalMatch[1].replace(',', '.'));
-    }
-
-    const items: any[] = [];
-    const rowRegex = /<tr[^>]*id=["']?Item\s*[\+_]?\s*\d+["']?[^>]*>([\s\S]*?)<\/tr>/gi;
-    let match;
-    while ((match = rowRegex.exec(html)) !== null) {
-      const rowHtml = match[1];
-
-      const nameMatch = rowHtml.match(/<span[^>]*class=["']?txtTit["']?[^>]*>([^<]+)<\/span>/i);
-      const rawName = nameMatch ? nameMatch[1].trim() : 'Item sem nome';
-
-      const codeMatch = rowHtml.match(/<span[^>]*class=["']?RCod["']?[^>]*>[\s\S]*?\(C[oó]digo:\s*([^\)]+)\)[\s\S]*?<\/span>/i);
-      const code = codeMatch ? codeMatch[1].trim() : '';
-
-      const qtdMatch = rowHtml.match(/<span[^>]*class=["']?Rqtd["']?[^>]*>[\s\S]*?Qtde\.:?(?:<\/strong>)?\s*([\d.,]+)<\/span>/i);
-      const quantity = qtdMatch ? parseFloat(qtdMatch[1].replace(',', '.')) : 1;
-
-      const unMatch = rowHtml.match(/<span[^>]*class=["']?RUN["']?[^>]*>[\s\S]*?UN:?\s*([^<]+)<\/span>/i);
-      const unit = unMatch ? unMatch[1].trim() : 'UN';
-
-      const vlUnitMatch = rowHtml.match(/<span[^>]*class=["']?RvlUnit["']?[^>]*>[\s\S]*?Vl\.\s*Unit\.:?[\s\S]*?([0-9.,]+)<\/span>/i);
-      const unitPrice = vlUnitMatch ? parseFloat(vlUnitMatch[1].replace(',', '.')) : 0;
-
-      const vlTotMatch = rowHtml.match(/<span[^>]*class=["']?valor["']?[^>]*>([^<]+)<\/span>/i);
-      const totalPrice = vlTotMatch ? parseFloat(vlTotMatch[1].replace(',', '.')) : quantity * unitPrice;
-
-      const category = guessCategory(rawName);
-      const specs = guessPackageSpecs(rawName, unit, quantity, unitPrice, totalPrice);
-
-      items.push({
-        rawName,
-        code,
-        quantity,
-        unit,
-        unitPrice: unitPrice > 0 ? unitPrice : quantity > 0 ? totalPrice / quantity : totalPrice,
-        totalPrice,
-        category,
-        suggestedPackageAmount: specs.amount,
-        suggestedUnit: specs.unit
-      });
-    }
+    const block = detectSefazBlock(html);
+    const parsed = parseNfceHtml(html, url);
+    const { supplier, cnpj, date, accessKey, nfcNumber, series, totalAmount, items } = parsed;
 
     if (items.length > 0) {
       console.log(`✅ [SEFAZ API] Sucesso! ${items.length} itens extraídos via parser HTML.`);
@@ -215,14 +323,34 @@ export default async function handler(req: Request, res: Response) {
       });
     }
 
+    // L24: página de bloqueio (Akamai/CAPTCHA) não tem itens — não adianta
+    // chamar o Gemini com a página de erro; devolve 200 com aviso próprio.
+    if (block.isAkamaiBlocked || block.isCaptchaOrBlocked) {
+      return res.json({
+        supplier: supplier !== 'Fornecedor / NFC-e' ? supplier : 'Supermercado (NFC-e SEFAZ)',
+        cnpj,
+        date,
+        accessKey,
+        nfcNumber,
+        series,
+        totalAmount,
+        paymentMethod: 'Cartão / Dinheiro',
+        items: [],
+        isCaptchaRequired: block.isCaptchaOrBlocked,
+        isBlocked: true,
+        warning: block.isAkamaiBlocked ? AKAMAI_BLOCK_WARNING : CAPTCHA_WARNING
+      });
+    }
+
     console.log('🤖 [SEFAZ API] Parser HTML padrão não localizou a tabela direta de itens. Acionando Gemini AI Fallback...');
     // Fallback to Gemini AI with formatted cleanText
-    const ai = getGeminiClient();
+    const cleanText = cleanSefazHtml(html);
     const prompt = `Analise o texto extraído da consulta pública da NFC-e da SEFAZ e retorne os dados fiscais e a lista de itens adquiridos com extrema precisão em JSON:
 Texto da página:
 ${cleanText}`;
 
     try {
+      const ai = getGeminiClient();
       const aiResponse = await ai.models.generateContent({
         model: 'gemini-2.5-flash',
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -290,8 +418,8 @@ ${cleanText}`;
       totalAmount,
       paymentMethod: 'Cartão / Dinheiro',
       items: [],
-      isCaptchaRequired: isCaptchaOrBlocked,
-      warning: 'A SEFAZ do estado requer validação de CAPTCHA / robô no navegador para esta consulta. Tire uma foto do cupom impresso ou cole o texto da página da SEFAZ para carregar todos os itens.'
+      isCaptchaRequired: block.isCaptchaOrBlocked,
+      warning: GENERIC_EMPTY_WARNING
     });
   } catch (err: any) {
     console.error('❌ [SEFAZ API] Erro ao consultar URL da SEFAZ:', err);

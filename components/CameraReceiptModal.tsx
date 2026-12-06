@@ -6,7 +6,7 @@ import { XMarkIcon } from './icons/XMarkIcon';
 import { CameraIcon } from './icons/CameraIcon';
 import { QrCodeIcon } from './icons/QrCodeIcon';
 import { ArrowUpTrayIcon } from './icons/ArrowUpTrayIcon';
-import { scanQrFromImage, compressImageForOcr, parseNfceTextContent, ParsedReceiptData } from '../services/receiptScanner';
+import { scanQrFromImage, compressImageForOcr, parseNfceTextContent, ParsedReceiptData, validateAccessKeyMod11, getAccessKeyUfCode, ACCESS_KEY_UF_NAMES } from '../services/receiptScanner';
 
 interface CameraReceiptModalProps {
   isOpen: boolean;
@@ -233,12 +233,15 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
   }, [mode, handleQrFound]);
 
   // Handle open/close and mode changes
+  // M9: a câmera só liga no modo QR Code — nos modos "Colar Texto" e
+  // "Chave" ela ficava ligada sem necessidade (antes ligava em qualquer
+  // modo exceto "Chave").
   useEffect(() => {
     if (isOpen) {
       qrFoundRef.current = false;
       zxingBusyRef.current = false;
       lastZxingAttemptRef.current = 0;
-      if (mode !== 'manualKey') {
+      if (mode === 'qrcode') {
         startCamera(selectedDeviceId || undefined);
       } else {
         stopStream();
@@ -262,23 +265,6 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
       animationFrameId.current = null;
     }
   }, [isOpen, isStreaming, mode, scanQrFrame]);
-
-  // Snapshot capture for AI reading with instant client compression
-  const handleTakeSnapshot = async () => {
-    if (!videoRef.current || !onCapturePhoto) return;
-    const video = videoRef.current;
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || 1600;
-    canvas.height = video.videoHeight || 1200;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const rawBase64 = canvas.toDataURL('image/jpeg', 0.85);
-      const compressed = await compressImageForOcr(rawBase64, 1600, 0.82);
-      stopStream();
-      onCapturePhoto(compressed);
-    }
-  };
 
   // Switch camera device
   const handleSwitchCamera = (newDeviceId: string) => {
@@ -354,6 +340,27 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
       alert('Por favor, informe a Chave de Acesso da nota fiscal (44 números) ou o link completo do QR Code.');
       return;
     }
+
+    // M12: chave de 44 dígitos é validada pelo dígito verificador (mod-11)
+    // antes de seguir; chave de outro estado não tem URL automática — só a
+    // de SP (35) monta o link direto da SEFAZ-SP.
+    if (clean.length === 44) {
+      if (!validateAccessKeyMod11(clean)) {
+        alert('Chave inválida: o dígito verificador (último número) não confere com os outros 43. Confira a chave digitada — pode haver um número trocado.');
+        return;
+      }
+      const ufCode = getAccessKeyUfCode(clean);
+      if (ufCode && ufCode !== '35') {
+        const ufName = ACCESS_KEY_UF_NAMES[ufCode] || `UF ${ufCode}`;
+        alert(
+          `Atenção: esta chave é de ${ufName}, não de São Paulo. A consulta automática por link só funciona para notas de SP — para esta nota, abra a consulta da SEFAZ do seu estado no navegador e use a opção "Colar Texto" com o texto copiado de lá.`
+        );
+        stopStream();
+        onScanSuccess(clean);
+        return;
+      }
+    }
+
     stopStream();
     // If it's a 44 digit key, construct the SP QR Code query URL for direct extraction
     if (clean.length === 44 && clean.startsWith('35')) {
@@ -521,23 +528,28 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
                     O governo exige a resolução de CAPTCHA no navegador. Para puxar todos os itens da nota:
                   </p>
                   <ul className="list-disc pl-4 space-y-0.5 mt-1">
-                    <li>Suba o <strong>Print/Foto da tela</strong> do site da SEFAZ na aba <strong>Foto</strong></li>
+                    <li>Suba o <strong>print/foto da tela</strong> do site da SEFAZ em <strong>“Carregar foto da galeria”</strong> (no rodapé deste modal)</li>
                     <li>Ou copie e cole o texto na aba <strong>Colar Texto</strong></li>
                   </ul>
                 </div>
               </div>
 
               <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                {manualAccessKey.replace(/[\s.-]/g, '').length >= 40 && (
-                  <a
-                    href={`https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaPublica.aspx?chaveNFe=${manualAccessKey.replace(/[\s.-]/g, '')}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="py-3 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-2xl transition flex items-center justify-center gap-1.5 text-center"
-                  >
-                    <span>Abrir na SEFAZ ↗</span>
-                  </a>
-                )}
+                {(() => {
+                  const cleanKey = manualAccessKey.replace(/[\s.-]/g, '');
+                  // O link abre o portal da SEFAZ-SP — só faz sentido para
+                  // chave de SP (35) com 44 dígitos (M12).
+                  return cleanKey.length === 44 && cleanKey.startsWith('35') ? (
+                    <a
+                      href={`https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaPublica.aspx?chaveNFe=${cleanKey}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="py-3 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-2xl transition flex items-center justify-center gap-1.5 text-center"
+                    >
+                      <span>Abrir na SEFAZ ↗</span>
+                    </a>
+                  ) : null;
+                })()}
                 <button
                   type="submit"
                   className="flex-1 py-3 px-4 bg-brand-primary hover:bg-rose-600 text-white font-bold text-xs rounded-2xl shadow-lg shadow-rose-500/25 transition"
@@ -644,7 +656,7 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
         >
           {/* Camera switcher or image fallback */}
           <div className="flex items-center gap-2 w-full sm:w-auto">
-            {mode !== 'manualKey' && devices.length > 1 ? (
+            {mode === 'qrcode' && devices.length > 1 ? (
               <select
                 value={selectedDeviceId}
                 onChange={(e) => handleSwitchCamera(e.target.value)}

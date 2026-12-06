@@ -3,7 +3,7 @@ import type { Ingredient, Packaging, Recipe, RecipeIngredient, RecipePackaging, 
 import { PlusIcon } from './icons/PlusIcon';
 import { TrashIcon } from './icons/TrashIcon';
 import { ConfirmModal } from './ConfirmModal';
-import { calculateCosts, convertToBaseUnitAmount } from './costCalculator';
+import { calculateCosts, convertToBaseUnitAmount, getBaseUnit } from './costCalculator';
 import { formatCurrency, safeParseFloat } from './utils';
 import { InformationCircleIcon } from './icons/InformationCircleIcon';
 import { ExclamationTriangleIcon } from './icons/ExclamationTriangleIcon';
@@ -88,7 +88,7 @@ const SearchableIngredientSelect: React.FC<{
         <div className="relative" ref={wrapperRef}>
             <input
                 type="text"
-                value={isOpen ? searchTerm : selectedIngredient?.name || ''}
+                value={isOpen ? searchTerm : selectedIngredient?.name || (currentIngredientId ? 'Item excluído' : '')}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 onFocus={() => setIsOpen(true)}
                 placeholder="Digite para buscar..."
@@ -120,43 +120,60 @@ const TimeInput: React.FC<{
     totalMinutes: number;
     onMinutesChange: (minutes: number) => void;
     cost: number;
-}> = ({ label, totalMinutes, onMinutesChange, cost }) => {
-    const [timeValue, setTimeValue] = useState<string>('0');
-    const [timeUnit, setTimeUnit] = useState<'minutos' | 'horas'>('minutos');
+    hint?: string;
+}> = ({ label, totalMinutes, onMinutesChange, cost, hint }) => {
+    // Unidade inicial: horas só quando o total é múltiplo exato de 60.
+    const [timeValue, setTimeValue] = useState<string>(() => {
+        const isHoursSuitable = totalMinutes >= 60 && totalMinutes % 60 === 0;
+        return String(isHoursSuitable ? totalMinutes / 60 : totalMinutes);
+    });
+    const [timeUnit, setTimeUnit] = useState<'minutos' | 'horas'>(() =>
+        totalMinutes >= 60 && totalMinutes % 60 === 0 ? 'horas' : 'minutos'
+    );
+    const [isFocused, setIsFocused] = useState(false);
+    // Minutos produzidos por ESTE campo: quando a mudança veio daqui, a
+    // exibição não é reescrita (L6: digitar "1,5 h" não vira "90 minutos").
+    const selfMinutesRef = useRef<number | null>(null);
 
     useEffect(() => {
+        if (isFocused) return; // não mexer no que o usuário está digitando
+        if (selfMinutesRef.current !== null) {
+            const fromSelf = Math.abs(selfMinutesRef.current - totalMinutes) < 1e-9;
+            selfMinutesRef.current = null;
+            if (fromSelf) return;
+        }
+        // Mudança externa (carregar, desfazer, resetar): sincroniza o valor
+        // mantendo a unidade escolhida pelo usuário, sem trocar horas/minutos.
         const currentMinutesInState = (safeParseFloat(timeValue)) * (timeUnit === 'horas' ? 60 : 1);
         if (Math.abs(currentMinutesInState - totalMinutes) < 1e-9) {
             return;
         }
-
-        const isHoursSuitable = totalMinutes >= 60 && totalMinutes % 60 === 0;
-        const currentUnit = isHoursSuitable ? 'horas' : 'minutos';
-        const currentValue = isHoursSuitable ? totalMinutes / 60 : totalMinutes;
-        setTimeUnit(currentUnit);
-        setTimeValue(String(currentValue));
-    }, [totalMinutes]);
+        setTimeValue(String(totalMinutes / (timeUnit === 'horas' ? 60 : 1)));
+    }, [totalMinutes, isFocused]);
 
     const handleValueChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         const value = e.target.value;
         setTimeValue(value);
-        const numericValue = safeParseFloat(value);
-        onMinutesChange(timeUnit === 'horas' ? numericValue * 60 : numericValue);
+        const numericValue = Math.max(0, safeParseFloat(value));
+        const minutes = timeUnit === 'horas' ? numericValue * 60 : numericValue;
+        selfMinutesRef.current = minutes;
+        onMinutesChange(minutes);
     };
 
     const handleUnitChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
         const newUnit = e.target.value as 'minutos' | 'horas';
         const oldUnit = timeUnit;
-        
-        const currentMinutes = (safeParseFloat(timeValue)) * (oldUnit === 'horas' ? 60 : 1);
-        
+
+        const currentMinutes = Math.max(0, (safeParseFloat(timeValue)) * (oldUnit === 'horas' ? 60 : 1));
+
         setTimeUnit(newUnit);
-        
+
         if (newUnit === 'horas') {
             setTimeValue(String(currentMinutes / 60));
         } else {
             setTimeValue(String(currentMinutes));
         }
+        selfMinutesRef.current = currentMinutes;
         onMinutesChange(currentMinutes);
     };
 
@@ -165,12 +182,13 @@ const TimeInput: React.FC<{
             <div className="flex-grow">
                 <label className="block text-sm font-medium text-brand-light-text dark:text-gray-400">{label}</label>
                 <div className="flex items-center">
-                    <input type="number" value={timeValue} onChange={handleValueChange} className={inputFieldClasses} placeholder="0" step="any" min="0"/>
+                    <input type="number" value={timeValue} onChange={handleValueChange} onFocus={() => setIsFocused(true)} onBlur={() => setIsFocused(false)} className={inputFieldClasses} placeholder="0" step="any" min="0"/>
                     <select value={timeUnit} onChange={handleUnitChange} className={`${selectFieldClasses} w-auto ml-2`}>
                         <option value="minutos">minutos</option>
                         <option value="horas">horas</option>
                     </select>
                 </div>
+                {hint && <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">{hint}</p>}
             </div>
             <div className="w-24 text-center pb-2">
                  <span className="text-sm font-semibold text-brand-text dark:text-gray-300">{formatCurrency(cost)}</span>
@@ -184,21 +202,28 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
   const [recipe, setRecipe] = useState<Omit<Recipe, 'id'>>(createEmptyRecipe());
   const [itemToDelete, setItemToDelete] = useState<ItemToDelete | null>(null);
   
-  // Scaling states
-  const [showScalingInput, setShowScalingInput] = useState(false);
-  const [scalingPercentage, setScalingPercentage] = useState('');
-  const [showPackagingWarning, setShowPackagingWarning] = useState(false);
-  
   // Individual adjustment state
   const [individualAdjustment, setIndividualAdjustment] = useState<{sectionId: string, ingId: string, percent: string} | null>(null);
+  const [showPackagingWarning, setShowPackagingWarning] = useState(false);
   
   const [initialRecipe, setInitialRecipe] = useState<Omit<Recipe, 'id'> | null>(null);
   const [lastRecipe, setLastRecipe] = useState<Omit<Recipe, 'id'> | null>(null);
 
   useEffect(() => {
-    const initialData = recipeToEdit 
+    const initialData = recipeToEdit
         ? JSON.parse(JSON.stringify(recipeToEdit))
         : createEmptyRecipe();
+
+    // Guardas para dados legados (L33): sem seções/embalagens a tela quebrava.
+    if (!Array.isArray(initialData.ingredientSections) || initialData.ingredientSections.length === 0) {
+      initialData.ingredientSections = [createNewSection()];
+    }
+    initialData.ingredientSections.forEach((section: IngredientSection) => {
+      if (!Array.isArray(section.ingredients)) section.ingredients = [];
+    });
+    if (!Array.isArray(initialData.packaging)) {
+      initialData.packaging = [];
+    }
     
     if (initialData.evaporationPercentage === undefined) {
       initialData.evaporationPercentage = 0;
@@ -236,14 +261,18 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
   
   const calculatedGrossYield = useMemo(() => {
     if (type !== 'filling') return 0;
-    
+
+    // L7: somar só os itens cuja unidade-base coincide com a unidade do
+    // rendimento (gramas com gramas, mililitros com mililitros) — nunca
+    // somar g com ml no mesmo total.
+    const yieldBaseUnit = getBaseUnit(recipe.yieldUnit || 'g');
     return recipe.ingredientSections.flatMap(section => section.ingredients).reduce((total, ing) => {
-        if (ing.unit === 'un') {
-            return total; // Cannot sum units
+        if (getBaseUnit(ing.unit) !== yieldBaseUnit) {
+            return total; // Unidade-base diferente (ex: 'un', ou g vs ml): não soma
         }
         return total + convertToBaseUnitAmount(ing.amount, ing.unit);
     }, 0);
-  }, [recipe.ingredientSections, type]);
+  }, [recipe.ingredientSections, recipe.yieldUnit, type]);
   
   useEffect(() => {
     if (type === 'filling') {
@@ -264,12 +293,22 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     const { name, value } = e.target;
     const isNumber = ['yieldAmount', 'evaporationPercentage', 'variableCostsPercentage', 'profitMargin', 'taxPercentage'].includes(name);
-    
-    setRecipe(prev => ({ ...prev, [name]: isNumber ? safeParseFloat(value) : value } as any));
+
+    if (!isNumber) {
+        setRecipe(prev => ({ ...prev, [name]: value } as any));
+        return;
+    }
+    // L10: quantidades/percentuais negativos travam em 0.
+    // L8: evaporação limitada a 0–100% (acima disso o recheio sumiria).
+    let parsed = Math.max(0, safeParseFloat(value));
+    if (name === 'evaporationPercentage') {
+        parsed = Math.min(100, parsed);
+    }
+    setRecipe(prev => ({ ...prev, [name]: parsed } as any));
   };
   
   const handleMinutesChange = useCallback((field: keyof Omit<Recipe, 'id'>, minutes: number) => {
-    setRecipe(prev => ({...prev, [field]: minutes}));
+    setRecipe(prev => ({...prev, [field]: Math.max(0, minutes)}));
   }, []);
 
   // Section handlers
@@ -294,31 +333,11 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
     setItemToDelete({ type: 'section', id: section.id, name: section.name });
   };
 
-  // Scaling Logic
-  const applyGlobalScale = (factor: number) => {
-    setLastRecipe(JSON.parse(JSON.stringify(recipe)));
-    setRecipe(prev => ({
-      ...prev,
-      ingredientSections: prev.ingredientSections.map(section => ({
-        ...section,
-        ingredients: section.ingredients.map(ing => ({
-          ...ing,
-          amount: parseFloat((ing.amount * factor).toFixed(4))
-        }))
-      })),
-      yieldAmount: parseFloat((prev.yieldAmount * factor).toFixed(4)),
-      laborMinutes: Math.round(prev.laborMinutes * factor),
-      energyUsageMinutes: Math.round(prev.energyUsageMinutes * factor),
-      gasUsageMinutes: Math.round(prev.gasUsageMinutes * factor),
-      packaging: [] // Clear packaging on scale change
-    }));
-    setShowPackagingWarning(true);
-  };
-
   const applyIndividualAdjustment = (applyToAll: boolean) => {
     if (!individualAdjustment) return;
     const percent = safeParseFloat(individualAdjustment.percent);
-    const factor = 1 + (percent / 100);
+    // Ajuste de -100% ou menos zeraria (ou negativaria) as quantidades.
+    const factor = Math.max(0, 1 + (percent / 100));
 
     setLastRecipe(JSON.parse(JSON.stringify(recipe)));
     setRecipe(prev => {
@@ -375,7 +394,8 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
       id: new Date().toISOString() + Math.random(),
       ingredientId: ingredients[0].id,
       amount: 0,
-      unit: 'g'
+      // H16: a linha nova usa a unidade do pacote do ingrediente, não sempre 'g'.
+      unit: ingredients[0].unit
     };
     setRecipe(prev => ({
         ...prev,
@@ -388,14 +408,16 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
   }
 
   const updateIngredient = (sectionId: string, ingredientId: string, field: keyof RecipeIngredient, value: any) => {
+    // L10: quantidade negativa trava em 0.
+    const safeValue = field === 'amount' ? Math.max(0, safeParseFloat(value)) : value;
     setRecipe(prev => ({
         ...prev,
         ingredientSections: prev.ingredientSections.map(section => {
             if (section.id !== sectionId) return section;
             return {
                 ...section,
-                ingredients: section.ingredients.map(ing => 
-                    ing.id === ingredientId ? { ...ing, [field]: value } : ing
+                ingredients: section.ingredients.map(ing =>
+                    ing.id === ingredientId ? { ...ing, [field]: safeValue } : ing
                 )
             };
         })
@@ -418,9 +440,11 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
   }
 
   const updatePackaging = (packagingId: string, field: keyof RecipePackaging, value: any) => {
+    // L10: quantidade negativa trava em 0.
+    const safeValue = field === 'amount' ? Math.max(0, safeParseFloat(value)) : value;
     setRecipe(prev => ({
         ...prev,
-        packaging: prev.packaging.map(pkg => pkg.id === packagingId ? { ...pkg, [field]: value } : pkg)
+        packaging: prev.packaging.map(pkg => pkg.id === packagingId ? { ...pkg, [field]: safeValue } : pkg)
     }));
   }
   
@@ -496,6 +520,12 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
     e.preventDefault();
     if (!recipe.name) {
         alert("Por favor, preencha o nome.");
+        return;
+    }
+    // L11: receita/recheio sem nenhum ingrediente não pode ser salva.
+    const totalIngredients = recipe.ingredientSections.reduce((count, section) => count + (section.ingredients?.length || 0), 0);
+    if (totalIngredients === 0) {
+        alert("Adicione ao menos um ingrediente antes de salvar.");
         return;
     }
     if (type === 'recipe' && recipe.yieldAmount <= 0) {
@@ -595,16 +625,17 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
                         <div className="flex gap-2">
                             <div className="flex-grow">
                                 <label htmlFor="yieldAmount" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Rendimento</label>
-                                <input 
-                                    type="number" 
-                                    name="yieldAmount" 
-                                    id="yieldAmount" 
-                                    value={recipe.yieldAmount || ''} 
-                                    onChange={handleInputChange}
-                                    className={inputFieldClasses} 
+                                <input
+                                    type="number"
+                                    name="yieldAmount"
+                                    id="yieldAmount"
+                                    value={recipe.yieldAmount || ''}
+                                    readOnly
+                                    className={`${inputFieldClasses} bg-gray-100 dark:bg-gray-700/50 cursor-not-allowed`}
                                     placeholder="0"
                                     step="any"
                                 />
+                                <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Calculado automaticamente a partir dos ingredientes.</p>
                             </div>
                             <div>
                                 <label htmlFor="yieldUnit" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Unidade</label>
@@ -758,22 +789,24 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
                         onMinutesChange={(m) => handleMinutesChange('laborMinutes', m)}
                         cost={calculatedCosts.laborCost}
                      />
-                     <TimeInput 
+                     <TimeInput
                         label="Uso de Energia (Ex: Forno Elétrico)"
                         totalMinutes={recipe.energyUsageMinutes}
                         onMinutesChange={(m) => handleMinutesChange('energyUsageMinutes', m)}
                         cost={calculatedCosts.energyCost}
+                        hint="Considera forno de 1 kW (1 kWh por hora de uso)."
                      />
-                      <TimeInput 
+                      <TimeInput
                         label="Tempo de Uso de Gás"
                         totalMinutes={recipe.gasUsageMinutes}
                         onMinutesChange={(m) => handleMinutesChange('gasUsageMinutes', m)}
                         cost={calculatedCosts.gasCost}
+                        hint="Considera botijão de ~60 h de uso."
                      />
                     {type === 'filling' && (
                         <div>
                             <label className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Porcentagem de Evaporação (%)</label>
-                            <input type="number" name="evaporationPercentage" value={recipe.evaporationPercentage || ''} onChange={handleInputChange} className={inputFieldClasses} placeholder="10" min="0" step="any" />
+                            <input type="number" name="evaporationPercentage" value={recipe.evaporationPercentage || ''} onChange={handleInputChange} className={inputFieldClasses} placeholder="10" min="0" max="100" step="any" />
                             <p className="text-xs text-brand-light-text dark:text-gray-500 mt-1">Percentual de perda de peso durante o cozimento/preparo.</p>
                         </div>
                     )}
@@ -799,6 +832,18 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
                 </div>
                 <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700 space-y-3 text-center">
                     <h2 className="font-display text-2xl text-brand-text dark:text-rose-100">Resultado Final</h2>
+                    {calculatedCosts.warnings.length > 0 && (
+                        <div className="p-4 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg text-left animate-fade-in">
+                            <p className="text-sm font-bold text-amber-800 dark:text-amber-200 flex items-center gap-2">
+                                <ExclamationTriangleIcon className="w-5 h-5 flex-shrink-0" /> Atenção
+                            </p>
+                            <ul className="list-disc list-inside mt-2 space-y-1 text-sm text-amber-800 dark:text-amber-200">
+                                {calculatedCosts.warnings.map((warning, index) => (
+                                    <li key={index}>{warning}</li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
                     {type === 'recipe' ? (
                         <div className="space-y-3">
                             <div className="p-4 bg-rose-50 dark:bg-gray-700/50 rounded-lg">
@@ -829,11 +874,17 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
                                 <p className="text-2xl font-bold text-blue-600 dark:text-blue-400">{calculatedCosts.netYieldAmount.toFixed(2)} {recipe.yieldUnit}</p>
                             </div>
                             <div className="p-4 bg-green-50 dark:bg-green-900/50 rounded-lg">
-                                <p className="text-sm text-green-700 dark:text-green-300">Preço por Kg</p>
+                                <p className="text-sm text-green-700 dark:text-green-300">
+                                    {(recipe.yieldUnit.toLowerCase().includes('ml') || recipe.yieldUnit.toLowerCase() === 'l')
+                                        ? 'Preço por Litro'
+                                        : 'Preço por Kg'}
+                                </p>
                                 <p className="text-4xl font-bold text-green-600 dark:text-green-400">
                                   { (recipe.yieldUnit.toLowerCase().includes('g') || recipe.yieldUnit.toLowerCase().includes('kg'))
                                     ? formatCurrency(calculatedCosts.pricePerKg)
-                                    : <span className="text-lg italic text-gray-500 flex items-center justify-center gap-2"><InformationCircleIcon className="w-5 h-5"/> Mude a unidade do rendimento para 'g' ou 'kg'</span>
+                                    : (recipe.yieldUnit.toLowerCase().includes('ml') || recipe.yieldUnit.toLowerCase() === 'l')
+                                      ? formatCurrency(calculatedCosts.pricePerLiter)
+                                      : <span className="text-lg italic text-gray-500 flex items-center justify-center gap-2"><InformationCircleIcon className="w-5 h-5"/> Mude a unidade do rendimento para 'g', 'kg', 'ml' ou 'l'</span>
                                   }
                                 </p>
                             </div>

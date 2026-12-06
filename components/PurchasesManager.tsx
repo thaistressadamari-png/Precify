@@ -56,7 +56,6 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedMonth, setSelectedMonth] = useState<string>('all');
-  const [selectedSupplier, setSelectedSupplier] = useState<string>('all');
 
   // Evolução Mensal: estilo do gráfico aprovado (Barras é o padrão)
   type ChartStyle = 'barras' | 'area' | 'linha';
@@ -97,6 +96,20 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     return `${y}-${m}-${day}`;
   };
 
+  // Cupons antigos podem não ter data: sem data, ordenam por último (M13/M28).
+  const receiptDateMs = (r: InvoiceReceipt) => {
+    const t = r.date ? new Date(r.date).getTime() : NaN;
+    return Number.isNaN(t) ? 0 : t;
+  };
+
+  // Rótulo curto de mês "YYYY-MM" -> "Dez/26" (L19d).
+  const MONTH_ABBR_PT = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+  const formatMonthKeyLabel = (key: string) => {
+    const [y, m] = key.split('-');
+    const idx = Number(m) - 1;
+    return idx >= 0 && idx < 12 ? `${MONTH_ABBR_PT[idx]}/${y.slice(2)}` : key;
+  };
+
   const [customStartDate, setCustomStartDate] = useState<string>(() => {
     const d = new Date();
     d.setDate(1);
@@ -124,24 +137,21 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
   // Process & group receipts by month for dashboard
+  // Cupons sem data são excluídos das estatísticas mensais (M13): não há
+  // mês "mágico" para jogá-los. As contagens ingredient/packaging foram
+  // removidas: eram calculadas aqui e nunca exibidas (L17).
   const monthlyStats = useMemo(() => {
-    const monthsMap: Record<string, { total: number; count: number; itemsCount: number; ingredientCount: number; packagingCount: number }> = {};
+    const monthsMap: Record<string, { total: number; count: number; itemsCount: number }> = {};
 
     receipts.forEach((r) => {
-      const monthKey = r.date ? r.date.substring(0, 7) : '2026-08';
+      if (!r.date) return;
+      const monthKey = r.date.substring(0, 7);
       if (!monthsMap[monthKey]) {
-        monthsMap[monthKey] = { total: 0, count: 0, itemsCount: 0, ingredientCount: 0, packagingCount: 0 };
+        monthsMap[monthKey] = { total: 0, count: 0, itemsCount: 0 };
       }
       monthsMap[monthKey].total += r.totalAmount || 0;
       monthsMap[monthKey].count += 1;
-      monthsMap[monthKey].itemsCount += r.items.length;
-      r.items.forEach((item) => {
-        if (item.category === 'packaging') {
-          monthsMap[monthKey].packagingCount += item.quantity || 1;
-        } else if (item.category === 'ingredient') {
-          monthsMap[monthKey].ingredientCount += item.quantity || 1;
-        }
-      });
+      monthsMap[monthKey].itemsCount += (r.items || []).length;
     });
 
     return monthsMap;
@@ -184,7 +194,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       end = yesterdayStr;
       title = 'Compras de Ontem';
       itemsTitle = 'Insumos de Ontem';
-      comparisonLabel = 'no dia';
+      comparisonLabel = 'vs anteontem';
       const dayBeforeYesterday = new Date(today);
       dayBeforeYesterday.setDate(dayBeforeYesterday.getDate() - 2);
       const dayBeforeYesterdayStr = formatYMD(dayBeforeYesterday);
@@ -196,7 +206,9 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       end = customEndDate || todayStr;
       title = 'Compras no Período';
       itemsTitle = 'Insumos no Período';
-      comparisonLabel = 'período personalizado';
+      // Sem período anterior para comparar: o rótulo fica vazio e o cartão
+      // mostra só a quantidade de notas (L19e).
+      comparisonLabel = '';
       prevPeriodTotal = 0;
     } else {
       // this_month (padrão)
@@ -216,19 +228,12 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
 
     const total = matchingReceipts.reduce((sum, r) => sum + (r.totalAmount || 0), 0);
     const receiptsCount = matchingReceipts.length;
+    // "Itens" aqui conta linhas de itens do cupom, não unidades (L18);
+    // as contagens por categoria foram removidas: nunca eram exibidas (L17).
     let itemsCount = 0;
-    let ingredientCount = 0;
-    let packagingCount = 0;
 
     matchingReceipts.forEach(r => {
-      itemsCount += r.items.length;
-      r.items.forEach(item => {
-        if (item.category === 'packaging') {
-          packagingCount += item.quantity || 1;
-        } else if (item.category === 'ingredient') {
-          ingredientCount += item.quantity || 1;
-        }
-      });
+      itemsCount += (r.items || []).length;
     });
 
     const growthPercent = prevPeriodTotal > 0 ? ((total - prevPeriodTotal) / prevPeriodTotal) * 100 : 0;
@@ -242,8 +247,6 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       total,
       receiptsCount,
       itemsCount,
-      ingredientCount,
-      packagingCount,
       prevPeriodTotal,
       growthPercent
     };
@@ -255,10 +258,13 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   }, [receipts]);
 
   const totalAllItems = useMemo(() => {
-    return receipts.reduce((sum, r) => sum + r.items.length, 0);
+    return receipts.reduce((sum, r) => sum + (r.items || []).length, 0);
   }, [receipts]);
 
-  const averageTicket = receipts.length > 0 ? totalAllTime / receipts.length : 0;
+  // Ticket médio: cupons manuais de R$ 0,00 não entram no denominador,
+  // senão um cupom vazio derruba a média (L19c).
+  const paidReceiptsCount = receipts.filter((r) => (r.totalAmount || 0) > 0).length;
+  const averageTicket = paidReceiptsCount > 0 ? totalAllTime / paidReceiptsCount : 0;
 
   // Top suppliers
   const topSuppliers = useMemo(() => {
@@ -297,17 +303,29 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const maxMonthValue = Math.max(...last6Months.map((m) => m.total), 100);
 
   // --- Evolução Mensal (modelo aprovado): tudo calculado a partir dos cupons ---
-  // Média mensal = total histórico / meses com compras (> 0), como no app atual.
-  const monthlyAverage =
-    totalAllTime / Math.max(last6Months.filter((m) => m.total > 0).length, 1);
+  // Média mensal = total DO PERÍODO (últimos 6 meses) / meses com compras
+  // (> 0) na janela. Usar o total histórico no numerador inflava a média
+  // quando há compras fora da janela (H8: em jan/2027, ~35% acima).
   const periodTotal = last6Months.reduce((sum, m) => sum + m.total, 0);
+  const monthlyAverage =
+    periodTotal / Math.max(last6Months.filter((m) => m.total > 0).length, 1);
   const maxMonth = last6Months.reduce((best, m) => (m.total > best.total ? m : best), last6Months[0]);
 
-  // Escala dinâmica: degrau "redondo" (1 mil, 5 mil...) com teto acima do pico.
+  // Escala dinâmica: degraus "redondos" e finos — o menor degrau cuja grade
+  // caiba em no máximo 6 linhas, para o teto ficar logo acima do pico
+  // (M30: pico de R$ 5.001 antes gerava teto de R$ 10.000 com só 3 linhas;
+  // agora dá teto de R$ 6.000 com 4 linhas).
+  const NICE_CHART_STEPS = [10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 25000, 50000, 100000];
   const chartStep =
-    maxMonthValue <= 5000 ? 1000 : maxMonthValue <= 25000 ? 5000 : maxMonthValue <= 100000 ? 20000 : 50000;
+    NICE_CHART_STEPS.find((s) => Math.ceil(maxMonthValue / s) <= 5) ??
+    Math.ceil(maxMonthValue / 5 / 1000) * 1000;
   const chartCeiling = Math.max(chartStep, Math.ceil(maxMonthValue / chartStep) * chartStep);
   const chartTicks = Array.from({ length: chartCeiling / chartStep + 1 }, (_, i) => i * chartStep);
+
+  // Linha da média travada no teto do gráfico (M29): após a correção H8 a
+  // média nunca passa do maior mês, mas a geometria usa o valor travado
+  // por segurança — a linha nunca sai do gráfico.
+  const chartAverage = Math.min(monthlyAverage, chartCeiling);
 
   // Geometria do gráfico SVG (sem dependências novas)
   const CHART_W = 600;
@@ -338,26 +356,36 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     prevChartMonth && prevChartMonth.total > 0
       ? ((selectedChartMonth.total - prevChartMonth.total) / prevChartMonth.total) * 100
       : null;
+  // Sem mês anterior com compras não há base percentual: se o mês atual
+  // voltou a ter compras após um mês zerado, é uma retomada — não "—" (L19a).
+  const selectedChartVariationLabel =
+    selectedChartVariation !== null
+      ? `${selectedChartVariation >= 0 ? '▲' : '▼'} ${Math.abs(selectedChartVariation).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}%`
+      : prevChartMonth && prevChartMonth.total === 0 && selectedChartMonth.total > 0
+        ? 'retomada'
+        : '—';
 
   const chartLinePoints = last6Months.map((m, i) => `${chartX(i)},${chartY(m.total)}`).join(' L ');
   const chartAreaPath = `M ${chartLinePoints} L ${chartX(last6Months.length - 1)},${chartY(0)} L ${chartX(0)},${chartY(0)} Z`;
 
   // Filtered receipts list
+  // Cupons antigos podem não ter data ou fornecedor: nada aqui assume
+  // esses campos (M28). O filtro por fornecedor foi removido: o estado
+  // existia, mas nenhum controle o alterava (L17).
   const filteredReceipts = useMemo(() => {
     return receipts
       .filter((r) => {
         const matchesSearch =
-          r.supplier.toLowerCase().includes(searchTerm.toLowerCase()) ||
+          (r.supplier || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
           (r.accessKey && r.accessKey.includes(searchTerm)) ||
-          r.items.some((i) => (i.targetName || i.rawName).toLowerCase().includes(searchTerm.toLowerCase()));
+          (r.items || []).some((i) => (i.targetName || i.rawName || '').toLowerCase().includes(searchTerm.toLowerCase()));
 
-        const matchesMonth = selectedMonth === 'all' || r.date.startsWith(selectedMonth);
-        const matchesSupplier = selectedSupplier === 'all' || r.supplier === selectedSupplier;
+        const matchesMonth = selectedMonth === 'all' || (r.date ? r.date.startsWith(selectedMonth) : false);
 
-        return matchesSearch && matchesMonth && matchesSupplier;
+        return matchesSearch && matchesMonth;
       })
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [receipts, searchTerm, selectedMonth, selectedSupplier]);
+      .sort((a, b) => receiptDateMs(b) - receiptDateMs(a));
+  }, [receipts, searchTerm, selectedMonth]);
 
   // Handlers for Receipt Ingestion
   const handleScanQrSuccess = async (decodedText: string) => {
@@ -542,7 +570,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
         type="file"
         ref={fileInputRef}
         onChange={handleFileUpload}
-        accept="image/*,application/pdf"
+        accept="image/*"
         className="hidden"
       />
       <input
@@ -685,21 +713,28 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
             </p>
             <div className="flex items-center gap-1.5 mt-1 text-xs">
               {periodStats.prevPeriodTotal > 0 ? (
-                <span
-                  className={`font-semibold ${
-                    periodStats.growthPercent <= 0 ? 'text-green-600 dark:text-green-400' : 'text-amber-600 dark:text-amber-400'
-                  }`}
-                >
-                  {periodStats.growthPercent > 0 ? `+${periodStats.growthPercent.toFixed(1)}%` : `${periodStats.growthPercent.toFixed(1)}%`}
-                </span>
-              ) : (
+                <>
+                  <span
+                    className={`font-semibold ${
+                      periodStats.growthPercent <= 0 ? 'text-green-600 dark:text-green-400' : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {periodStats.growthPercent > 0 ? `+${periodStats.growthPercent.toFixed(1)}%` : `${periodStats.growthPercent.toFixed(1)}%`}
+                  </span>
+                  <span className="text-brand-light-text dark:text-gray-400">{periodStats.comparisonLabel}</span>
+                </>
+              ) : periodFilter === 'custom' ? (
                 <span className="text-gray-400">
-                  {periodFilter === 'custom'
-                    ? `${periodStats.receiptsCount} nota(s)`
-                    : 'Período atual'}
+                  {periodStats.receiptsCount} nota(s) no período selecionado
                 </span>
+              ) : periodStats.total > 0 ? (
+                <>
+                  <span className="font-semibold text-green-600 dark:text-green-400">retomada</span>
+                  <span className="text-brand-light-text dark:text-gray-400">{periodStats.comparisonLabel}</span>
+                </>
+              ) : (
+                <span className="text-gray-400">sem compras no período</span>
               )}
-              <span className="text-brand-light-text dark:text-gray-400">{periodStats.comparisonLabel}</span>
             </div>
 
             {/* If custom period is active, display compact date inputs inside card */}
@@ -739,7 +774,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
               {periodStats.itemsCount}
             </p>
             <p className="text-xs text-brand-light-text dark:text-gray-400 mt-1">
-              produtos adquiridos em {periodStats.receiptsCount} nota{periodStats.receiptsCount !== 1 ? 's' : ''}
+              linhas de itens em {periodStats.receiptsCount} nota{periodStats.receiptsCount !== 1 ? 's' : ''}
             </p>
           </div>
         </div>
@@ -759,7 +794,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
               {formatCurrency(totalAllTime)}
             </p>
             <p className="text-xs text-brand-light-text dark:text-gray-400 mt-1">
-              {receipts.length} cupons / {totalAllItems} itens no total
+              {receipts.length} cupons / {totalAllItems} linhas de itens no total
             </p>
           </div>
         </div>
@@ -779,7 +814,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
               {formatCurrency(averageTicket)}
             </p>
             <p className="text-xs text-brand-light-text dark:text-gray-400 mt-1">
-              gasto médio por compra realizada
+              gasto médio por compra realizada (sem cupons de R$ 0,00)
             </p>
           </div>
         </div>
@@ -825,9 +860,9 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                   Maior mês
                 </p>
                 <p className="text-sm sm:text-base font-bold text-brand-primary truncate">
-                  {formatCurrency(maxMonth.total)}
+                  {maxMonth.total > 0 ? formatCurrency(maxMonth.total) : '—'}
                 </p>
-                <p className="text-[10px] text-gray-400 truncate">{maxMonth.label}</p>
+                <p className="text-[10px] text-gray-400 truncate">{maxMonth.total > 0 ? maxMonth.label : '—'}</p>
               </div>
             </div>
 
@@ -934,15 +969,15 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                   <line
                     x1={PLOT_LEFT}
                     x2={CHART_W - PLOT_RIGHT}
-                    y1={chartY(monthlyAverage)}
-                    y2={chartY(monthlyAverage)}
+                    y1={chartY(chartAverage)}
+                    y2={chartY(chartAverage)}
                     stroke="#D97706"
                     strokeWidth={1.5}
                     strokeDasharray="6 4"
                   />
                   <rect
                     x={CHART_W - PLOT_RIGHT - 102}
-                    y={Math.max(0, chartY(monthlyAverage) - 25)}
+                    y={Math.max(0, chartY(chartAverage) - 25)}
                     width={102}
                     height={17}
                     rx={8.5}
@@ -950,7 +985,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                   />
                   <text
                     x={CHART_W - PLOT_RIGHT - 51}
-                    y={Math.max(0, chartY(monthlyAverage) - 25) + 12}
+                    y={Math.max(0, chartY(chartAverage) - 25) + 12}
                     textAnchor="middle"
                     className="fill-amber-800 dark:fill-amber-200 text-[10px] font-bold"
                   >
@@ -1185,9 +1220,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                   Variação
                 </p>
                 <p className="text-sm font-bold text-brand-text dark:text-gray-200">
-                  {selectedChartVariation === null
-                    ? '—'
-                    : `${selectedChartVariation >= 0 ? '▲' : '▼'} ${Math.abs(selectedChartVariation).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}%`}
+                  {selectedChartVariationLabel}
                 </p>
               </div>
             </div>
@@ -1282,7 +1315,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                 .sort((a, b) => b.localeCompare(a))
                 .map((m) => (
                   <option key={m} value={m}>
-                    {m}
+                    {formatMonthKeyLabel(m)}
                   </option>
                 ))}
             </select>
@@ -1325,11 +1358,14 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
             {/* Mobile Cards View (< md) */}
             <div className="grid grid-cols-1 gap-3 md:hidden">
               {filteredReceipts.map((receipt) => {
-                const formattedDate = new Date(receipt.date + 'T12:00:00').toLocaleDateString('pt-BR', {
-                  day: '2-digit',
-                  month: '2-digit',
-                  year: 'numeric'
-                });
+                const formattedDate = receipt.date
+                  ? new Date(receipt.date + 'T12:00:00').toLocaleDateString('pt-BR', {
+                      day: '2-digit',
+                      month: '2-digit',
+                      year: 'numeric'
+                    })
+                  : 'Sem data';
+                const itemLinesCount = (receipt.items || []).length;
 
                 return (
                   <div
@@ -1356,7 +1392,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
 
                     <div className="flex justify-between items-center pt-2 border-t border-rose-100 dark:border-gray-600">
                       <span className="px-2.5 py-1 bg-white dark:bg-gray-800 text-brand-primary dark:text-rose-200 rounded-lg text-xs font-bold border border-rose-100 dark:border-gray-700">
-                        {receipt.items.length} {receipt.items.length === 1 ? 'item' : 'itens'}
+                        {itemLinesCount} {itemLinesCount === 1 ? 'linha de item' : 'linhas de itens'}
                       </span>
                       <button
                         type="button"
@@ -1390,11 +1426,14 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                 </thead>
                 <tbody className="divide-y divide-rose-100/60 dark:divide-gray-700/60">
                   {filteredReceipts.map((receipt) => {
-                    const formattedDate = new Date(receipt.date + 'T12:00:00').toLocaleDateString('pt-BR', {
-                      day: '2-digit',
-                      month: '2-digit',
-                      year: 'numeric'
-                    });
+                    const formattedDate = receipt.date
+                      ? new Date(receipt.date + 'T12:00:00').toLocaleDateString('pt-BR', {
+                          day: '2-digit',
+                          month: '2-digit',
+                          year: 'numeric'
+                        })
+                      : 'Sem data';
+                    const itemLinesCount = (receipt.items || []).length;
 
                     return (
                       <tr
@@ -1416,7 +1455,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                         </td>
                         <td className="p-3.5">
                           <span className="px-2.5 py-1 bg-rose-100/70 dark:bg-gray-700 text-brand-primary dark:text-rose-200 rounded-lg text-xs font-bold">
-                            {receipt.items.length} itens
+                            {itemLinesCount} linhas de itens
                           </span>
                         </td>
                         <td className="p-3.5 text-gray-600 dark:text-gray-300 text-xs">

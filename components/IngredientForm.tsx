@@ -4,7 +4,7 @@ import { PlusIcon } from './icons/PlusIcon';
 import { PencilIcon } from './icons/PencilIcon';
 import { safeParseFloat } from './utils';
 
-type IngredientFormData = {
+export type IngredientFormData = {
   name: string;
   supplier: string;
   packagePrice: string;
@@ -29,6 +29,23 @@ const emptyPurchaseData: Omit<IngredientFormData, 'name'> = {
   purchaseDate: getTodaysDateString(),
 };
 
+/**
+ * (L3) Valida os dados do formulário. Retorna a mensagem de erro ou null quando válido.
+ * O nome é validado após `trim()`: nome só com espaços é rejeitado.
+ */
+export const validateIngredientFormInput = (formData: IngredientFormData): string | null => {
+    const packagePrice = safeParseFloat(formData.packagePrice);
+    const packageAmount = safeParseFloat(formData.packageAmount);
+    if (!formData.name.trim() || !formData.purchaseDate || packagePrice <= 0 || packageAmount <= 0) {
+        return "Por favor, preencha nome, data, preço e quantidade corretamente.";
+    }
+    return null;
+};
+
+/** (L3) Indica se a data da compra está no futuro (comparação de datas ISO `YYYY-MM-DD`). */
+export const isFuturePurchaseDate = (date: string, today: string = getTodaysDateString()): boolean =>
+    date > today;
+
 interface IngredientFormProps {
     onSave: (ingredient: Ingredient) => void;
     onCancel: () => void;
@@ -44,8 +61,10 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
     
     useEffect(() => {
         if (mode === 'edit' && ingredientToEdit) {
-            const latestPurchase = ingredientToEdit.history.length > 0
-                ? [...ingredientToEdit.history].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())[0]
+            // (L31) Ingrediente importado pode não ter `history`: usar [] como padrão.
+            const history = ingredientToEdit.history ?? [];
+            const latestPurchase = history.length > 0
+                ? [...history].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())[0]
                 : null;
             
             setFormData({
@@ -80,13 +99,21 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
 
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        const packagePrice = safeParseFloat(formData.packagePrice);
-        const packageAmount = safeParseFloat(formData.packageAmount);
-
-        if (!formData.name || !formData.purchaseDate || packagePrice <= 0 || packageAmount <= 0) {
-            alert("Por favor, preencha nome, data, preço e quantidade corretamente.");
+        // (L3) Nome só com espaços é rejeitado (trim) e salvo sem espaços nas pontas.
+        const trimmedName = formData.name.trim();
+        const validationError = validateIngredientFormInput(formData);
+        if (validationError) {
+            alert(validationError);
             return;
         }
+
+        // (L3) Data futura: apenas avisar, sem bloquear — a usuária confirma se quiser continuar.
+        if (isFuturePurchaseDate(formData.purchaseDate) && !window.confirm("A data da compra está no futuro. Deseja salvar mesmo assim?")) {
+            return;
+        }
+
+        const packagePrice = safeParseFloat(formData.packagePrice);
+        const packageAmount = safeParseFloat(formData.packageAmount);
 
         const purchaseDataFromForm = {
             date: formData.purchaseDate,
@@ -120,7 +147,9 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
 
 
         if (mode === 'edit' && ingredientToEdit) {
-            const sortedHistory = [...ingredientToEdit.history].sort((a,b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+            // (L31) Ingrediente importado pode não ter `history`: usar [] como padrão.
+            const history = ingredientToEdit.history ?? [];
+            const sortedHistory = [...history].sort((a,b) => new Date(b.date).getTime() - new Date(a.date).getTime());
             const latestPurchaseId = sortedHistory.length > 0 ? sortedHistory[0].id : null;
             
             if (!latestPurchaseId) {
@@ -128,11 +157,11 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
                 return;
             }
 
-            const updatedHistory = ingredientToEdit.history.map(p =>
+            const updatedHistory = history.map(p =>
                 p.id === latestPurchaseId ? { ...p, ...purchaseDataFromForm } : p
             );
             
-            const ingredientShell = { ...ingredientToEdit, name: formData.name };
+            const ingredientShell = { ...ingredientToEdit, name: trimmedName };
             onSave(updateIngredientFromHistory(ingredientShell, updatedHistory));
 
         } else if (mode === 'addPurchase' && ingredientToEdit) {
@@ -140,7 +169,7 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
                 id: new Date().toISOString() + Math.random(),
                 ...purchaseDataFromForm,
             };
-            const updatedHistory = [...ingredientToEdit.history, newPurchase];
+            const updatedHistory = [...(ingredientToEdit.history ?? []), newPurchase];
             onSave(updateIngredientFromHistory(ingredientToEdit, updatedHistory));
 
         } else { // mode === 'create'
@@ -152,7 +181,7 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
             // FIX: Add missing properties to satisfy the Omit<Ingredient, 'id'> type.
             // These are temporary values that will be overwritten by updateIngredientFromHistory.
             const ingredientShell: Omit<Ingredient, 'id'> = {
-                name: formData.name,
+                name: trimmedName,
                 packagePrice: 0,
                 packageAmount: 0,
                 unit: 'g', // temporary

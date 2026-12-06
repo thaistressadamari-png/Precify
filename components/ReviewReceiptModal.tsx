@@ -10,7 +10,18 @@ import { SearchIcon } from './icons/SearchIcon';
 import { CameraIcon } from './icons/CameraIcon';
 import { ArrowUpTrayIcon } from './icons/ArrowUpTrayIcon';
 import { formatCurrency, safeParseFloat } from './utils';
-import { findBestMatch, parseReceiptImageWithGemini, parseNfceTextContent, compressImageForOcr } from '../services/receiptScanner';
+import { findBestMatch, guessPackageSpecs, parseReceiptImageWithGemini, parseNfceTextContent, compressImageForOcr } from '../services/receiptScanner';
+
+// Data de hoje no fuso horário local (L30) — mesmo padrão de
+// IngredientForm.tsx. `toISOString()` usa UTC e erra o dia perto da
+// meia-noite no Brasil.
+const getTodaysDateString = () => {
+  const today = new Date();
+  const year = today.getFullYear();
+  const month = (today.getMonth() + 1).toString().padStart(2, '0');
+  const day = today.getDate().toString().padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
 
 interface ReviewReceiptModalProps {
   isOpen: boolean;
@@ -29,6 +40,22 @@ interface ReviewReceiptModalProps {
     updatedEquipment?: Equipment[]
   ) => void;
 }
+
+// Preço de UMA embalagem a gravar no catálogo (C1). Regra: nunca o total
+// do cupom; usa o preço já revisado, senão o unitário da nota (Vl. Unit.),
+// senão total/quantidade. Exportada para teste unitário.
+export const resolveCatalogPackagePrice = (item: {
+  packagePrice?: number;
+  unitPrice?: number;
+  totalPrice?: number;
+  quantity?: number;
+}): number => {
+  if (item.packagePrice && item.packagePrice > 0) return item.packagePrice;
+  if (item.unitPrice && item.unitPrice > 0) return item.unitPrice;
+  const qty = Number(item.quantity) || 1;
+  if (item.totalPrice && item.totalPrice > 0 && qty > 0) return item.totalPrice / qty;
+  return item.totalPrice || 0;
+};
 
 // Helper Combobox component for interactive search & selection when linking existing products
 interface LinkItemComboboxProps {
@@ -251,10 +278,16 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
   onConfirm
 }) => {
   const [supplier, setSupplier] = useState<string>(initialReceipt.supplier || 'Supermercado / Loja');
-  const [date, setDate] = useState<string>(initialReceipt.date || new Date().toISOString().substring(0, 10));
+  const [date, setDate] = useState<string>(initialReceipt.date || getTodaysDateString());
   const [accessKey, setAccessKey] = useState<string>(initialReceipt.accessKey || '');
   const [cnpj, setCnpj] = useState<string>(initialReceipt.cnpj || '');
   const [notes, setNotes] = useState<string>(initialReceipt.notes || '');
+  // M5: número/série/forma de pagamento também são estado do modal, para
+  // que um reprocessamento dentro da revisão consiga resetá-los junto com
+  // a chave (antes vinham sempre de initialReceipt e ficavam presos).
+  const [nfcNumber, setNfcNumber] = useState<string>(initialReceipt.nfcNumber || '');
+  const [series, setSeries] = useState<string>(initialReceipt.series || '');
+  const [paymentMethod, setPaymentMethod] = useState<string>(initialReceipt.paymentMethod || '');
 
   // Lock body scroll when modal is active
   useEffect(() => {
@@ -327,13 +360,44 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
       item.suggestedPackageAmount ||
       (category === 'equipment' ? (item.quantity || 1) : 1);
 
+    // C1: o preço gravado no catálogo é SEMPRE o preço de UMA embalagem.
+    // Antes: packagePrice = item.packagePrice || item.totalPrice — com
+    // quantidade > 1 o TOTAL era gravado como preço de uma embalagem
+    // (ex.: 7x creme de leite a R$ 3,79 virava "R$ 26,53 / 200 g").
+    // - Item VINCULADO: o pacote já cadastrado é 1 unidade de venda, então
+    //   o preço é o unitPrice da nota (Vl. Unit.).
+    // - Item NOVO: specs.price de guessPackageSpecs, coerente com
+    //   specs.amount (preço de um pacote daquele tamanho; quando o nome não
+    //   traz tamanho, amount = quantidade comprada e price = total/quantity).
+    // Se o item já trouxer packagePrice (revisão reaberta), respeita-o.
+    const quantity = item.quantity || 1;
+    const unitPrice =
+      item.unitPrice > 0
+        ? item.unitPrice
+        : quantity > 0 && item.totalPrice > 0
+        ? item.totalPrice / quantity
+        : item.packagePrice || 0;
+    const specs = guessPackageSpecs(
+      item.rawName || '',
+      item.unit || 'UN',
+      quantity,
+      unitPrice,
+      item.totalPrice || 0
+    );
+    const packagePrice =
+      item.packagePrice > 0
+        ? item.packagePrice
+        : isLinkExisting
+        ? resolveCatalogPackagePrice({ unitPrice, totalPrice: item.totalPrice || 0, quantity })
+        : specs.price;
+
     return {
       id: item.id || `item-${Date.now()}-${index}`,
       rawName: item.rawName,
       code: item.code || '',
-      quantity: item.quantity || 1,
+      quantity: quantity,
       unit: item.unit || 'UN',
-      unitPrice: item.unitPrice || item.packagePrice || 0,
+      unitPrice: unitPrice,
       totalPrice: item.totalPrice || item.packagePrice || 0,
       category: category,
       linkType: isLinkExisting ? 'existing' : 'new',
@@ -341,7 +405,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
       targetName: targetName,
       packageAmount: packageAmount,
       targetUnit: targetUnit,
-      packagePrice: item.packagePrice || item.totalPrice || item.unitPrice || 0
+      packagePrice: packagePrice
     };
   };
 
@@ -377,6 +441,13 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
         if (parsed.supplier) setSupplier(parsed.supplier);
         if (parsed.cnpj) setCnpj(parsed.cnpj);
         if (parsed.date) setDate(parsed.date);
+        // M5: re-ler a foto dentro da revisão descarta os dados da nota
+        // anterior — a chave, o número, a série e o pagamento são da nova
+        // leitura (ou vazios, se a nova leitura não trouxer).
+        setAccessKey(parsed.accessKey || '');
+        setNfcNumber(parsed.nfcNumber || '');
+        setSeries(parsed.series || '');
+        setPaymentMethod(parsed.paymentMethod || '');
       } else {
         setOcrError('Não foi possível identificar os produtos na foto. Tente enviar uma foto mais nítida do cupom.');
       }
@@ -421,6 +492,13 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
         if (parsed.supplier && parsed.supplier !== 'Fornecedor / NFC-e') setSupplier(parsed.supplier);
         if (parsed.cnpj) setCnpj(parsed.cnpj);
         if (parsed.date) setDate(parsed.date);
+        // M5: re-colar o texto dentro da revisão descarta os dados da nota
+        // anterior — a chave, o número, a série e o pagamento são da nova
+        // leitura (ou vazios, se a nova leitura não trouxer).
+        setAccessKey(parsed.accessKey || '');
+        setNfcNumber(parsed.nfcNumber || '');
+        setSeries(parsed.series || '');
+        setPaymentMethod(parsed.paymentMethod || '');
         setPastedText('');
       } else {
         setOcrError('Não foi possível identificar produtos no texto colado. Tente enviar uma foto do cupom.');
@@ -440,21 +518,25 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
         const updated = { ...item, ...updates };
 
         // If category changes, reset or re-evaluate link
+        // M6: ao trocar a categoria, unidade e quantidade do pacote passam
+        // a ser as do item vinculado (antes ficavam o padrão 'un'/'g' e a
+        // quantidade antiga, dessincronizados do cadastro).
         if (updates.category && updates.category !== item.category) {
           if (updated.category === 'packaging') {
-            updated.targetUnit = 'un';
             const match = findBestMatch(updated.rawName, 'packaging', existingIngredients, existingPackaging);
             if (match) {
+              const pkgObj = existingPackaging.find((p) => p.id === match.id);
               updated.linkType = 'existing';
               updated.existingTargetId = match.id;
               updated.targetName = match.name;
+              updated.targetUnit = pkgObj?.unit || 'un';
+              updated.packageAmount = pkgObj?.amount || updated.packageAmount;
             } else {
+              updated.targetUnit = 'un';
               updated.linkType = 'new';
               updated.existingTargetId = undefined;
             }
           } else if (updated.category === 'equipment') {
-            updated.targetUnit = 'un';
-            updated.packageAmount = item.quantity || 1;
             const equipMatch = existingEquipment.find(
               (e) => e.name.toLowerCase().trim() === updated.rawName.toLowerCase().trim()
             );
@@ -462,18 +544,25 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
               updated.linkType = 'existing';
               updated.existingTargetId = equipMatch.id;
               updated.targetName = equipMatch.name;
+              updated.targetUnit = 'un';
+              updated.packageAmount = equipMatch.quantity || 1;
             } else {
+              updated.targetUnit = 'un';
+              updated.packageAmount = item.quantity || 1;
               updated.linkType = 'new';
               updated.existingTargetId = undefined;
             }
           } else if (updated.category === 'ingredient') {
-            updated.targetUnit = 'g';
             const match = findBestMatch(updated.rawName, 'ingredient', existingIngredients, existingPackaging);
             if (match) {
+              const ingObj = existingIngredients.find((i) => i.id === match.id);
               updated.linkType = 'existing';
               updated.existingTargetId = match.id;
               updated.targetName = match.name;
+              updated.targetUnit = ingObj?.unit || 'g';
+              updated.packageAmount = ingObj?.packageAmount || updated.packageAmount;
             } else {
+              updated.targetUnit = 'g';
               updated.linkType = 'new';
               updated.existingTargetId = undefined;
             }
@@ -558,6 +647,20 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
       return;
     }
 
+    // M7: "Vincular" sem produto escolhido não pode confirmar — a escolha
+    // do produto existente é explícita (o select de Ação não pré-escolhe
+    // mais o primeiro da lista). Sem isso, o item cairia no ramo de "novo"
+    // e duplicaria o cadastro silenciosamente.
+    const unlinkedItem = validItems.find(
+      (i) => i.linkType === 'existing' && !i.existingTargetId
+    );
+    if (unlinkedItem) {
+      alert(
+        `Escolha o produto existente para vincular em "${unlinkedItem.targetName || unlinkedItem.rawName}" (campo "Vincular Existente") ou mude a ação para "Novo".`
+      );
+      return;
+    }
+
     const newIngredients: Ingredient[] = [];
     const updatedIngredients: Ingredient[] = [];
     const newPackaging: Packaging[] = [];
@@ -571,7 +674,11 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
     const currentEquipmentMap = new Map<string, Equipment>(existingEquipment.map((e) => [e.id, { ...e }]));
 
     validItems.forEach((item) => {
-      const packagePrice = item.packagePrice > 0 ? item.packagePrice : item.totalPrice;
+      // C1: preço do catálogo = preço de UMA embalagem (ver
+      // resolveCatalogPackagePrice). O total do cupom nunca pode ser usado
+      // como preço unitário — com quantidade > 1 ele inflaria o preço
+      // cadastrado.
+      const packagePrice = resolveCatalogPackagePrice(item);
       const packageAmount = item.packageAmount > 0 ? item.packageAmount : 1;
 
       if (item.category === 'ingredient') {
@@ -683,10 +790,10 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
       date: date,
       cnpj: cnpj || '',
       accessKey: accessKey || '',
-      nfcNumber: initialReceipt.nfcNumber || '',
-      series: initialReceipt.series || '',
+      nfcNumber: nfcNumber || '',
+      series: series || '',
       totalAmount: calculateTotalReceipt,
-      paymentMethod: initialReceipt.paymentMethod || 'Cupom Fiscal',
+      paymentMethod: paymentMethod || 'Cupom Fiscal',
       items: validItems.map((it) => ({
         id: it.id,
         rawName: it.rawName || '',
@@ -932,7 +1039,6 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
           {/* Product Cards com Alto Contraste, Cores do Sistema e Linha Fiscal Detalhada */}
           {items.map((item, idx) => {
             const isIgnore = item.category === 'ignore';
-            const isPackaging = item.category === 'packaging';
             const isIngredient = item.category === 'ingredient';
             const isEquipment = item.category === 'equipment';
             const searchVal = (searchFilter[item.id] || '').toLowerCase().trim();
@@ -1038,26 +1144,15 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                           value={item.linkType}
                           onChange={(e) => {
                             const newLinkType = e.target.value as 'new' | 'existing';
-                            let targetId: string | undefined = undefined;
-                            let targetName = item.targetName;
-
-                            if (newLinkType === 'existing') {
-                              if (isIngredient && existingIngredients.length > 0) {
-                                targetId = existingIngredients[0].id;
-                                targetName = existingIngredients[0].name;
-                              } else if (isPackaging && existingPackaging.length > 0) {
-                                targetId = existingPackaging[0].id;
-                                targetName = existingPackaging[0].name;
-                              } else if (isEquipment && existingEquipment.length > 0) {
-                                targetId = existingEquipment[0].id;
-                                targetName = existingEquipment[0].name;
-                              }
-                            }
-
+                            // M7: "Vincular" NÃO pré-escolhe o primeiro item
+                            // da lista — a escolha do produto existente é
+                            // explícita, no campo "Vincular Existente". Sem
+                            // escolha, a confirmação é bloqueada (ver
+                            // handleConfirmAll).
                             handleItemChange(item.id, {
                               linkType: newLinkType,
-                              existingTargetId: targetId,
-                              targetName
+                              existingTargetId: undefined,
+                              targetName: newLinkType === 'existing' ? item.rawName : item.targetName
                             });
                           }}
                           className={`w-full h-8 px-2 text-xs rounded-lg font-medium outline-none border transition ${
@@ -1153,6 +1248,43 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                     </>
                   )}
                 </div>
+
+                {/* Linha 4: Preço por embalagem (editável) — C1: o preço
+                    gravado no catálogo é o de UMA embalagem, e o usuário
+                    pode corrigi-lo aqui (antes o cartão não tinha campo de
+                    preço e o item manual nascia com preço 0 sem como
+                    editar). Para item manual (total 0), o preço digitado
+                    alimenta também o total do cupom. */}
+                {!isIgnore && (
+                  <div className="px-2.5 sm:px-3 pt-2 pb-2.5 border-t border-rose-100/70 dark:border-gray-700/70 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                    <label className="text-[10px] font-bold uppercase text-brand-light-text dark:text-gray-400 tracking-wider">
+                      Preço por embalagem
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <span className="text-xs font-bold text-brand-text dark:text-gray-100">R$</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={item.packagePrice}
+                        onChange={(e) => {
+                          const v = safeParseFloat(e.target.value);
+                          handleItemChange(item.id, {
+                            packagePrice: v,
+                            ...(item.totalPrice === 0
+                              ? { unitPrice: v, totalPrice: v * (item.quantity || 1) }
+                              : {})
+                          });
+                        }}
+                        className="w-24 h-8 px-2 text-xs text-right bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-semibold text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition"
+                        placeholder="0,00"
+                      />
+                    </div>
+                    <span className="text-[10px] text-gray-500 dark:text-gray-400">
+                      1 embalagem ({item.packageAmount} {item.targetUnit}) = {formatCurrency(item.packagePrice)} · este é o preço que vai para o cadastro
+                    </span>
+                  </div>
+                )}
               </div>
             );
           })}

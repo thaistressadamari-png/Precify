@@ -18,7 +18,49 @@ interface EquipmentManagerProps {
   onDelete: (equipmentId: string) => void;
   onImport: (newEquipment: Equipment[]) => void;
   onDuplicate: (equipment: Equipment) => void;
+  /** (Contrato E1/H4) Devolve os NOMES das receitas que usam o item. Opcional: sem ela, o modal não lista receitas. Equipamentos não são usados em receitas, então a lista tende a vir vazia. */
+  findRecipesUsing?: (itemId: string) => string[];
 }
+
+/** Normaliza texto para busca: remove acentos e ignora maiúsculas/minúsculas (L2). Ex.: "acucar" encontra "Açúcar". */
+export const normalizeSearchText = (text: string): string =>
+  text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === 'number' && isFinite(value);
+
+/**
+ * Valida TODOS os itens de um arquivo JSON de equipamentos (H15).
+ * Retorna null quando o arquivo é válido, ou uma mensagem de erro clara
+ * indicando o item (posição e nome, quando houver) e o campo problemático.
+ * Um único item malformado rejeita o arquivo inteiro, em vez de salvar e quebrar a página.
+ * ("quantity" é opcional no arquivo — quando ausente, o app assume 1.)
+ */
+export const validateImportedEquipment = (parsedData: unknown): string | null => {
+  if (!Array.isArray(parsedData)) {
+    return 'O arquivo deve conter uma lista de equipamentos.';
+  }
+  for (let i = 0; i < parsedData.length; i++) {
+    const item: unknown = parsedData[i];
+    const label = `Item ${i + 1}`;
+    if (typeof item !== 'object' || item === null) {
+      return `${label}: não é um equipamento válido.`;
+    }
+    const equip = item as Partial<Equipment>;
+    const nameLabel = isNonEmptyString(equip.name) ? `"${equip.name}"` : `(posição ${i + 1})`;
+    if (!isNonEmptyString(equip.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
+    if (!isNonEmptyString(equip.name)) return `${label}: campo "name" ausente ou inválido.`;
+    if (!isFiniteNumber(equip.price)) return `${label} "${equip.name}": campo "price" ausente ou inválido.`;
+    if (equip.quantity !== undefined && !isFiniteNumber(equip.quantity)) return `${label} "${equip.name}": campo "quantity" inválido.`;
+    if (equip.supplier !== undefined && typeof equip.supplier !== 'string') return `${label} "${equip.name}": campo "supplier" inválido.`;
+    if (equip.purchaseDate !== undefined && typeof equip.purchaseDate !== 'string') return `${label} "${equip.name}": campo "purchaseDate" inválido.`;
+    if (equip.notes !== undefined && typeof equip.notes !== 'string') return `${label} "${equip.name}": campo "notes" inválido.`;
+  }
+  return null;
+};
 
 export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
   equipment,
@@ -27,6 +69,7 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
   onDelete,
   onImport,
   onDuplicate,
+  findRecipesUsing,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [equipmentIdToDelete, setEquipmentIdToDelete] = useState<string | null>(null);
@@ -45,12 +88,12 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
   };
 
   const filteredEquipment = useMemo(() => {
-    const term = searchTerm.toLowerCase();
+    const term = normalizeSearchText(searchTerm);
     return equipment.filter(
       (item) =>
-        item.name.toLowerCase().includes(term) ||
-        (item.supplier && item.supplier.toLowerCase().includes(term)) ||
-        (item.notes && item.notes.toLowerCase().includes(term))
+        normalizeSearchText(item.name).includes(term) ||
+        (item.supplier && normalizeSearchText(item.supplier).includes(term)) ||
+        (item.notes && normalizeSearchText(item.notes).includes(term))
     );
   }, [equipment, searchTerm]);
 
@@ -58,6 +101,16 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
     if (!equipmentIdToDelete) return null;
     return equipment.find((i) => i.id === equipmentIdToDelete);
   }, [equipmentIdToDelete, equipment]);
+
+  // (H4) Receitas que usam o equipamento a excluir, via prop do App (contrato E1). Defensivo: sem a prop, lista vazia.
+  const recipesUsingEquipment = useMemo(() => {
+    if (!equipmentIdToDelete || !findRecipesUsing) return [];
+    try {
+      return findRecipesUsing(equipmentIdToDelete) ?? [];
+    } catch {
+      return [];
+    }
+  }, [equipmentIdToDelete, findRecipesUsing]);
 
   // Statistics
   const totalInvestment = useMemo(() => {
@@ -96,11 +149,11 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
         if (typeof text !== 'string') throw new Error('Conteúdo do arquivo inválido.');
         const parsedData = JSON.parse(text);
 
-        if (
-          !Array.isArray(parsedData) ||
-          (parsedData.length > 0 && (!parsedData[0].id || !parsedData[0].name || parsedData[0].price === undefined))
-        ) {
-          throw new Error('Formato de arquivo inválido para equipamentos.');
+        // Validação total (H15): TODOS os itens são verificados; qualquer item
+        // malformado rejeita o arquivo inteiro com mensagem clara.
+        const validationError = validateImportedEquipment(parsedData);
+        if (validationError) {
+          throw new Error(`Formato de arquivo inválido para equipamentos. ${validationError}`);
         }
 
         setDataToImport(parsedData as Equipment[]);
@@ -358,17 +411,17 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
       {/* Modal de Confirmação de Exclusão */}
       <ConfirmModal
         isOpen={!!equipmentIdToDelete}
-        onClose={() => setEquipmentIdToDelete(null)}
+        onCancel={() => setEquipmentIdToDelete(null)}
         onConfirm={confirmDelete}
         title="Excluir Equipamento"
-        message={`Tem certeza que deseja excluir "${equipmentToDelete?.name}"? Esta ação não pode ser desfeita.`}
+        message={`Tem certeza que deseja excluir "${equipmentToDelete?.name}"? Esta ação não pode ser desfeita.${recipesUsingEquipment.length > 0 ? ` Atenção: usado nas receitas: ${recipesUsingEquipment.join(', ')}. Excluir pode deixar o custo dessas receitas incorreto.` : ''}`}
       />
 
       {/* Modal de Confirmação de Importação */}
       {dataToImport && (
         <ConfirmModal
           isOpen={true}
-          onClose={() => setDataToImport(null)}
+          onCancel={() => setDataToImport(null)}
           onConfirm={confirmImport}
           title="Importar Equipamentos"
           message={`Foram encontrados ${dataToImport.length} equipamento(s) no arquivo. Deseja substituir os atuais?`}

@@ -33,12 +33,32 @@ interface ConsolidatedRawItem {
 }
 
 /**
+ * Adiciona um aviso à lista, sem repetir mensagens idênticas.
+ */
+function addWarning(warnings: string[], message: string): void {
+  if (!warnings.includes(message)) {
+    warnings.push(message);
+  }
+}
+
+/**
+ * Rendimento líquido de uma receita/recheio: rendimento bruto descontada a
+ * evaporação (mesma fórmula de costCalculator.ts). É o que de fato fica
+ * disponível para uso depois do preparo.
+ */
+function getNetYieldAmount(recipe: Recipe): number {
+  const evaporation = recipe.evaporationPercentage || 0;
+  return (recipe.yieldAmount || 0) * (1 - evaporation / 100);
+}
+
+/**
  * Desdobra os ingredientes de uma receita, incluindo recheios compostos
  */
 function extractIngredientsFromRecipe(
   recipe: Recipe,
   multiplier: number,
-  allFillings: Recipe[]
+  allFillings: Recipe[],
+  warnings: string[] = []
 ): ConsolidatedRawItem[] {
   const result: ConsolidatedRawItem[] = [];
 
@@ -51,14 +71,33 @@ function extractIngredientsFromRecipe(
         const fillingId = item.ingredientId.replace('filling-', '');
         const matchingFilling = allFillings.find(f => f.id === fillingId);
 
-        if (matchingFilling && matchingFilling.yieldAmount > 0) {
-          // O recheio rende yieldAmount (ex: 500g). A receita usa item.amount (ex: 250g).
-          // Proporção de fornada do recheio:
-          const fillingProportion = (totalAmount / matchingFilling.yieldAmount);
-          const subItems = extractIngredientsFromRecipe(matchingFilling, fillingProportion, allFillings);
-          result.push(...subItems);
+        if (!matchingFilling) {
+          addWarning(warnings, `Recheio "${fillingId}" usado em "${recipe.name}" não foi encontrado — item ignorado na lista de compras.`);
           return;
         }
+
+        // Usa o rendimento LÍQUIDO (bruto menos evaporação): é o que de fato
+        // fica disponível para uso depois do preparo. Com 10% de evaporação,
+        // usar o bruto subestimaria os insumos em 10%.
+        const netYield = getNetYieldAmount(matchingFilling);
+        if (netYield <= 0) {
+          addWarning(warnings, `Recheio "${matchingFilling.name}" tem rendimento líquido inválido (${netYield} ${matchingFilling.yieldUnit}) — item ignorado na lista de compras.`);
+          return;
+        }
+
+        // Converte a quantidade usada para a unidade do rendimento do recheio
+        // antes de calcular a proporção (ex.: 0,25 kg -> 250 g quando o
+        // rendimento é 495 g). Sem isso a proporção saía 1000x menor.
+        const amountInYieldUnit = convertUnitAmount(totalAmount, item.unit, matchingFilling.yieldUnit as Unit);
+        if (amountInYieldUnit === null) {
+          addWarning(warnings, `Recheio "${matchingFilling.name}": não foi possível converter ${totalAmount} ${item.unit} para ${matchingFilling.yieldUnit} — item ignorado na lista de compras.`);
+          return;
+        }
+
+        const fillingProportion = amountInYieldUnit / netYield;
+        const subItems = extractIngredientsFromRecipe(matchingFilling, fillingProportion, allFillings, warnings);
+        result.push(...subItems);
+        return;
       }
 
       result.push({
@@ -74,35 +113,50 @@ function extractIngredientsFromRecipe(
 }
 
 /**
- * Gera uma Ordem de Compra consolidada a partir de receitas e suas fornadas
+ * Gera uma Ordem de Compra consolidada a partir de receitas e suas fornadas.
+ * Retorna a ordem com um campo aditivo `warnings`: avisos sobre itens
+ * ignorados (sem correspondência no catálogo, recheio inválido) ou
+ * desdobrados em linhas separadas por unidade incompatível.
  */
 export function generatePurchaseOrder(
   selections: RecipeSelection[],
   catalogIngredients: Ingredient[],
   allFillings: Recipe[] = [],
   customName?: string
-): PurchaseOrder {
+): PurchaseOrder & { warnings: string[] } {
+  const warnings: string[] = [];
+
   // 1. Filtrar seleções válidas com pelo menos 0.01 fornada
   const activeSelections = selections.filter(s => s.batches > 0);
 
-  // 2. Extrair e acumular todos os insumos brutos
-  const rawItemsMap = new Map<string, { amount: number; unit: Unit }>();
+  // 2. Extrair e acumular todos os insumos brutos.
+  // Um ingrediente pode ter mais de uma linha quando aparece em unidades
+  // incompatíveis (ex.: un e g) — unidades diferentes nunca são somadas.
+  const rawItemsMap = new Map<string, { amount: number; unit: Unit }[]>();
 
   activeSelections.forEach(sel => {
-    const items = extractIngredientsFromRecipe(sel.recipe, sel.batches, allFillings);
+    const items = extractIngredientsFromRecipe(sel.recipe, sel.batches, allFillings, warnings);
     items.forEach(raw => {
-      const existing = rawItemsMap.get(raw.ingredientId);
-      if (!existing) {
-        rawItemsMap.set(raw.ingredientId, { amount: raw.amount, unit: raw.unit });
-      } else {
-        // Tenta converter se as unidades diferirem
-        const converted = convertUnitAmount(raw.amount, raw.unit, existing.unit);
+      const entries = rawItemsMap.get(raw.ingredientId);
+      if (!entries) {
+        rawItemsMap.set(raw.ingredientId, [{ amount: raw.amount, unit: raw.unit }]);
+        return;
+      }
+      // Procura uma linha existente cuja unidade seja conversível para a nova
+      let merged = false;
+      for (const entry of entries) {
+        const converted = convertUnitAmount(raw.amount, raw.unit, entry.unit);
         if (converted !== null) {
-          existing.amount += converted;
-        } else {
-          // Se forem incompatíveis, mantém a soma bruta
-          existing.amount += raw.amount;
+          entry.amount += converted;
+          merged = true;
+          break;
         }
+      }
+      if (!merged) {
+        // Unidades incompatíveis (ex.: 2 un + 100 g): nunca somar os valores
+        // brutos — cria uma linha separada por unidade e avisa.
+        entries.push({ amount: raw.amount, unit: raw.unit });
+        addWarning(warnings, `Ingrediente "${raw.ingredientId}" aparece em unidades incompatíveis — criado um item separado por unidade na lista de compras.`);
       }
     });
   });
@@ -120,41 +174,52 @@ export function generatePurchaseOrder(
   const items: PurchaseOrderItem[] = [];
   let totalEstimatedCost = 0;
 
-  rawItemsMap.forEach((req, ingredientId) => {
+  rawItemsMap.forEach((entries, ingredientId) => {
     const catalogItem = catalogIngredients.find(ing => ing.id === ingredientId);
 
-    const name = catalogItem ? catalogItem.name : `Ingrediente (${ingredientId})`;
-    const supplier = catalogItem?.supplier || undefined;
-    const packageAmount = catalogItem?.packageAmount || 1;
-    const packageUnit = catalogItem?.unit || req.unit;
-    const packagePrice = catalogItem?.packagePrice || 0;
-
-    // Converter quantidade necessária para a unidade da embalagem comercial
-    const convertedToPackageUnit = convertUnitAmount(req.amount, req.unit, packageUnit);
-    const amountInPkgUnit = convertedToPackageUnit !== null ? convertedToPackageUnit : req.amount;
-
-    // Calcular quantidade de pacotes comerciais inteiros necessários (teto / arredondamento para cima)
-    let packagesToBuy = 1;
-    if (packageAmount > 0 && amountInPkgUnit > 0) {
-      packagesToBuy = Math.ceil(amountInPkgUnit / packageAmount);
+    // Ingrediente/recheio sem correspondência no catálogo (ex.: excluído):
+    // nunca fabricar linha fantasma ("Ingrediente (id)", 1 pacote a R$ 0,00)
+    // — o item é ignorado e o motivo vai para warnings.
+    if (!catalogItem) {
+      addWarning(warnings, `Ingrediente "${ingredientId}" não foi encontrado no catálogo — item ignorado na lista de compras.`);
+      return;
     }
 
-    const estimatedCost = packagesToBuy * packagePrice;
-    totalEstimatedCost += estimatedCost;
+    entries.forEach(req => {
+      const name = catalogItem.name;
+      const supplier = catalogItem.supplier || undefined;
+      const packageAmount = catalogItem.packageAmount || 1;
+      const packageUnit = catalogItem.unit || req.unit;
+      const packagePrice = catalogItem.packagePrice || 0;
 
-    items.push({
-      id: `poi-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      ingredientId,
-      ingredientName: name,
-      supplier,
-      totalRequiredAmount: req.amount,
-      recipeUnit: req.unit,
-      packageAmount,
-      packageUnit,
-      packagePrice,
-      packagesToBuy,
-      estimatedCost,
-      checked: false,
+      // Converter quantidade necessária para a unidade da embalagem comercial
+      const convertedToPackageUnit = convertUnitAmount(req.amount, req.unit, packageUnit);
+      const amountInPkgUnit = convertedToPackageUnit !== null ? convertedToPackageUnit : req.amount;
+
+      // Calcular quantidade de pacotes comerciais inteiros necessários (teto / arredondamento para cima).
+      // Quantidade 0 não compra nada: packagesToBuy = 0 (antes começava em 1).
+      let packagesToBuy = amountInPkgUnit > 0 ? 1 : 0;
+      if (packageAmount > 0 && amountInPkgUnit > 0) {
+        packagesToBuy = Math.ceil(amountInPkgUnit / packageAmount);
+      }
+
+      const estimatedCost = packagesToBuy * packagePrice;
+      totalEstimatedCost += estimatedCost;
+
+      items.push({
+        id: `poi-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+        ingredientId,
+        ingredientName: name,
+        supplier,
+        totalRequiredAmount: req.amount,
+        recipeUnit: req.unit,
+        packageAmount,
+        packageUnit,
+        packagePrice,
+        packagesToBuy,
+        estimatedCost,
+        checked: false,
+      });
     });
   });
 
@@ -173,6 +238,7 @@ export function generatePurchaseOrder(
     recipes: recipeRefs,
     items,
     totalEstimatedCost,
+    warnings,
   };
 }
 
@@ -218,6 +284,14 @@ export function formatOrderForWhatsApp(order: PurchaseOrder): string {
 
   if (order.notes) {
     text += `\n📌 *Observações:* ${order.notes}\n`;
+  }
+
+  const warnings = (order as PurchaseOrder & { warnings?: string[] }).warnings;
+  if (warnings && warnings.length > 0) {
+    text += `\n⚠️ *Atenção — confira antes de comprar:*\n`;
+    warnings.forEach(w => {
+      text += `• ${w}\n`;
+    });
   }
 
   return text;

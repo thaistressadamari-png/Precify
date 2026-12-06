@@ -18,6 +18,14 @@ const emptyEquipmentData: Omit<Equipment, 'id'> = {
   notes: '',
 };
 
+/**
+ * (L28) Converte o valor digitado no campo de quantidade. Usa `parseFloat`
+ * (não `parseInt`): "2.5" continua 2.5 em vez de virar 2 silenciosamente.
+ * Quantidade mínima 1; valor inválido ou vazio volta para 1.
+ */
+export const parseEquipmentQuantity = (value: string): number =>
+  Math.max(1, parseFloat(value) || 1);
+
 export const EquipmentForm: React.FC<EquipmentFormProps> = ({ onSave, onCancel, equipmentToEdit }) => {
   const [equipment, setEquipment] = useState(emptyEquipmentData);
 
@@ -44,14 +52,15 @@ export const EquipmentForm: React.FC<EquipmentFormProps> = ({ onSave, onCancel, 
     const isNumber = ['price', 'quantity'].includes(name);
     setEquipment((prev) => ({
       ...prev,
-      [name]: isNumber ? (name === 'quantity' ? Math.max(1, parseInt(value) || 1) : safeParseFloat(value)) : value,
+      [name]: isNumber ? (name === 'quantity' ? parseEquipmentQuantity(value) : safeParseFloat(value)) : value,
     }));
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!equipment.name.trim() || equipment.price <= 0) {
-      alert('Por favor, preencha o nome do equipamento e o valor pago.');
+    // (L28) Preço 0 é permitido: equipamento ganho ou brinde. Só valores negativos são inválidos.
+    if (!equipment.name.trim() || equipment.price < 0 || !isFinite(equipment.price)) {
+      alert('Por favor, preencha o nome do equipamento e um valor válido (use 0 se o equipamento foi ganho ou é brinde).');
       return;
     }
 
@@ -119,7 +128,7 @@ export const EquipmentForm: React.FC<EquipmentFormProps> = ({ onSave, onCancel, 
             {/* Preço Pago */}
             <div>
               <label htmlFor="price" className="block text-sm font-semibold text-brand-light-text dark:text-gray-300 mb-1">
-                Valor Pago (R$) *
+                Valor Pago (R$) * <span className="font-normal text-xs">(0 se foi ganho/brinde)</span>
               </label>
               <input
                 type="number"
@@ -131,7 +140,6 @@ export const EquipmentForm: React.FC<EquipmentFormProps> = ({ onSave, onCancel, 
                 placeholder="35,90"
                 step="0.01"
                 min="0"
-                required
               />
             </div>
 
@@ -149,6 +157,7 @@ export const EquipmentForm: React.FC<EquipmentFormProps> = ({ onSave, onCancel, 
                 className="w-full px-3.5 py-2.5 bg-white dark:bg-gray-700 dark:text-gray-100 border border-rose-200 dark:border-gray-600 rounded-xl shadow-xs focus:outline-none focus:ring-2 focus:ring-brand-primary/40 focus:border-brand-primary text-sm"
                 placeholder="1"
                 min="1"
+                step="any"
                 required
               />
             </div>

@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import type { Ingredient, Packaging, Equipment, Recipe, AppSettings, Page, Unit, User, GlobalConfig, InvoiceReceipt, PurchaseOrder, PriceChangeAlert } from './types';
+import type { Ingredient, Packaging, Equipment, Recipe, AppSettings, Page, Unit, User, GlobalConfig, InvoiceReceipt, PurchaseOrder, PriceChangeAlert, Purchase } from './types';
 import { IngredientManager } from './components/IngredientManager';
 import { PackagingManager } from './components/PackagingManager';
 import { EquipmentManager } from './components/EquipmentManager';
@@ -65,6 +65,66 @@ const useDarkMode = () => {
   return [isDarkMode, setIsDarkMode] as const;
 };
 
+// ---- Pacote E1: helpers puros (exportados para testes) ----
+
+/** Gera IDs únicos mesmo em duplicações em rajada (L4). */
+export const generateUniqueId = (prefix: string): string =>
+  `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+/**
+ * Recalcula preço/quantidade/unidade/fornecedor/data do ingrediente a partir
+ * do histórico restante (H3). Mesma lógica de `updateIngredientFromHistory`
+ * do IngredientForm, sem mutar o array original.
+ */
+export const recalculateIngredientFromHistory = (ingredient: Ingredient, history: Purchase[]): Ingredient => {
+  const sorted = [...history].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+  if (sorted.length === 0) {
+    const { purchaseDate: _purchaseDate, supplier: _supplier, ...rest } = ingredient;
+    return { ...rest, history: [], packagePrice: 0, packageAmount: 0, unit: 'g' };
+  }
+  const latest = sorted[0];
+  return {
+    ...ingredient,
+    supplier: latest.supplier,
+    packagePrice: latest.packagePrice,
+    packageAmount: latest.packageAmount,
+    unit: latest.unit,
+    purchaseDate: latest.date,
+    history: sorted,
+  };
+};
+
+/** Merge do settings carregado com os padrões (M15): `{}` é truthy e não pode substituir os padrões. */
+export const mergeSettingsWithDefaults = (loaded: Partial<AppSettings> | null | undefined): AppSettings => ({
+  ...defaultSettings,
+  ...(loaded || {}),
+});
+
+/**
+ * Devolve os NOMES das receitas e recheios que usam o item (H4).
+ * Ingredientes são referenciados por `ingredientId`; recheios, por `filling-<id>`;
+ * embalagens, por `packagingId`. Equipamentos não são referenciados por receitas.
+ */
+export const findRecipesUsingItem = (itemId: string, recipes: Recipe[], fillings: Recipe[]): string[] => {
+  const names = new Set<string>();
+  const scan = (list: Recipe[]) => {
+    for (const recipe of list) {
+      const usesIngredient = (recipe.ingredientSections || []).some((section) =>
+        (section.ingredients || []).some((ri) => ri.ingredientId === itemId || ri.ingredientId === `filling-${itemId}`)
+      );
+      const usesPackaging = (recipe.packaging || []).some((p) => p.packagingId === itemId);
+      if (usesIngredient || usesPackaging) names.add(recipe.name);
+    }
+  };
+  scan(recipes);
+  scan(fillings);
+  return [...names];
+};
+
+/** Comparação de snapshot para o autosave (H11): só salva quando há mudança real pós-load. */
+export const hasAppDataChanged = (currentSnapshot: string, lastSavedSnapshot: string | null): boolean =>
+  lastSavedSnapshot === null || currentSnapshot !== lastSavedSnapshot;
+
 const App: React.FC = () => {
   const [activeUser, setActiveUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -112,17 +172,39 @@ const App: React.FC = () => {
   const [isCurrentUserAdmin, setIsCurrentUserAdmin] = useState(false);
   const [isAdminMode, setIsAdminMode] = useState(false);
 
+  // Pacote E1: erros visíveis de carga/salvamento (H9/H10/H12) e controle do autosave (H11/M32)
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [globalConfigLoaded, setGlobalConfigLoaded] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [authRetryTick, setAuthRetryTick] = useState(0);
+  const lastSavedSnapshotRef = useRef<string | null>(null);
+  const latestDataRef = useRef<{ ingredients: Ingredient[]; packaging: Packaging[]; equipment: Equipment[]; recipes: Recipe[]; fillings: Recipe[]; settings: AppSettings; receipts: InvoiceReceipt[]; purchaseOrders: PurchaseOrder[]; priceChangeAlerts: PriceChangeAlert[] } | null>(null);
+  const activeUserIdRef = useRef<string | null>(null);
+
   // Fetch Global Config
   useEffect(() => {
     const unsub = onSnapshot(doc(db, "app_config", "global"), (docSnap) => {
       if (docSnap.exists()) {
         setGlobalConfig(docSnap.data() as GlobalConfig);
       }
+      // M18: a config chegou (mesmo que o documento não exista) — o trial pode ser calculado.
+      setGlobalConfigLoaded(true);
+    }, (error) => {
+      // M32c: onSnapshot com callback de erro. Sem a config, usa o padrão (trial de 4 dias).
+      console.error('[CONFIG] Falha ao carregar configuração global, usando padrões:', error);
+      setGlobalConfigLoaded(true);
     });
     return () => unsub();
   }, []);
   
   useEffect(() => {
+    // M18: não calcular o trial nem criar o documento do usuário antes do snapshot
+    // da config global chegar — senão o trial pode ser criado com o padrão de 4 dias.
+    if (!globalConfigLoaded) return;
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (user) {
         try {
@@ -149,6 +231,7 @@ const App: React.FC = () => {
               };
               setIsCurrentUserAdmin(isAdmin);
               setActiveUser(fullUser);
+              setAuthError(null);
               const trialExpired = fullUser.trialEndsAt && fullUser.trialEndsAt.toDate() < new Date();
               const isSubscribed = fullUser.isSubscribed;
               const hasGivenFeedback = fullUser.hasGivenFeedback;
@@ -174,14 +257,18 @@ const App: React.FC = () => {
                 await setDoc(userDocRef, newUserDoc);
                 const fullUser: User = { id: user.uid, email: user.email!, name: newUserDoc.name, trialEndsAt: trialTimestamp, hasGivenFeedback: false, isSubscribed: false, role: 'user' };
                 setActiveUser(fullUser);
+                setAuthError(null);
             }
         } catch (error) {
             console.error(error);
-            await signOut(auth);
+            // H12: falha de rede ao buscar o perfil NÃO desloga a usuária — mostra
+            // o erro com opção de tentar de novo (a sessão do Firebase continua válida).
+            setAuthError('Não foi possível carregar seus dados. Verifique sua conexão com a internet e tente novamente.');
             setActiveUser(null);
         }
       } else {
         setActiveUser(null);
+        setAuthError(null);
         setPage('dashboard');
         setView('landing');
         setShowSubscriptionFlow(false);
@@ -192,9 +279,10 @@ const App: React.FC = () => {
       setAuthLoading(false);
     });
     return () => unsubscribe();
-  }, [globalConfig.trialDays]);
+  }, [globalConfig.trialDays, globalConfigLoaded, authRetryTick]);
 
   useEffect(() => {
+    activeUserIdRef.current = userId;
     if (!userId) {
         setIngredients(defaultIngredients);
         setPackaging(defaultPackaging);
@@ -206,36 +294,72 @@ const App: React.FC = () => {
         setPurchaseOrders([]);
         setPriceChangeAlerts([]);
         initialLoadComplete.current = false;
+        lastSavedSnapshotRef.current = null;
+        setLoadError(null);
         setDataLoading(false);
         return;
     }
     setDataLoading(true);
+    setLoadError(null);
     initialLoadComplete.current = false;
+    const fetchUserId = userId;
     const fetchData = async () => {
         const userDocRef = doc(db, "appData", userId);
         try {
             const docSnap = await getDoc(userDocRef);
+            // M32e: ignora o resultado se o usuário mudou no meio do carregamento.
+            if (fetchUserId !== activeUserIdRef.current) return;
             if (docSnap.exists()) {
                 const data = docSnap.data();
-                setIngredients(data.ingredients || defaultIngredients);
-                setPackaging(data.packaging || defaultPackaging);
-                setEquipment(data.equipment || defaultEquipment);
-                setRecipes(data.recipes || defaultRecipes);
-                setFillings(data.fillings || []);
-                setSettings(data.settings || defaultSettings);
-                setReceipts(data.receipts || []);
-                setPurchaseOrders(data.purchaseOrders || []);
-                setPriceChangeAlerts(data.priceChangeAlerts || []);
+                const loaded = {
+                    ingredients: data.ingredients || defaultIngredients,
+                    packaging: data.packaging || defaultPackaging,
+                    equipment: data.equipment || defaultEquipment,
+                    recipes: data.recipes || defaultRecipes,
+                    fillings: data.fillings || [],
+                    settings: mergeSettingsWithDefaults(data.settings),
+                    receipts: data.receipts || [],
+                    purchaseOrders: data.purchaseOrders || [],
+                    priceChangeAlerts: data.priceChangeAlerts || [],
+                };
+                setIngredients(loaded.ingredients);
+                setPackaging(loaded.packaging);
+                setEquipment(loaded.equipment);
+                setRecipes(loaded.recipes);
+                setFillings(loaded.fillings);
+                setSettings(loaded.settings);
+                setReceipts(loaded.receipts);
+                setPurchaseOrders(loaded.purchaseOrders);
+                setPriceChangeAlerts(loaded.priceChangeAlerts);
+                // H11: snapshot do estado recém-carregado — o autosave só dispara
+                // quando o estado divergir dele (mudança real pós-load).
+                lastSavedSnapshotRef.current = JSON.stringify(loaded);
+            } else {
+                lastSavedSnapshotRef.current = JSON.stringify({
+                    ingredients: defaultIngredients,
+                    packaging: defaultPackaging,
+                    equipment: defaultEquipment,
+                    recipes: defaultRecipes,
+                    fillings: [],
+                    settings: defaultSettings,
+                    receipts: [],
+                    purchaseOrders: [],
+                    priceChangeAlerts: [],
+                });
             }
             initialLoadComplete.current = true;
         } catch (error) {
             console.error(error);
+            if (fetchUserId !== activeUserIdRef.current) return;
+            // H9: erro visível — e initialLoadComplete continua false, então o
+            // autosave NÃO sobrescreve a nuvem com os padrões vazios.
+            setLoadError('Não foi possível carregar seus dados da nuvem. Verifique sua conexão e toque em "Tentar novamente". Seus dados não foram apagados — o app abriu com os valores padrão apenas para visualização.');
         } finally {
-            setDataLoading(false);
+            if (fetchUserId === activeUserIdRef.current) setDataLoading(false);
         }
     };
     fetchData();
-  }, [userId]);
+  }, [userId, loadAttempt]);
   
   const cleanForFirestore = useCallback((obj: any): any => {
     if (obj === undefined || obj === null) return null;
@@ -255,30 +379,68 @@ const App: React.FC = () => {
     return obj;
   }, []);
 
-  const saveData = useCallback(async (dataToSave: any) => {
-    if (!userId) return;
+  const saveData = useCallback(async (dataToSave: any): Promise<boolean> => {
+    if (!userId) return false;
     const userDocRef = doc(db, "appData", userId);
     try {
       const sanitized = cleanForFirestore(dataToSave);
-      await setDoc(userDocRef, sanitized);
+      // H10: merge para não apagar campos que outro cliente/versão tenha gravado.
+      await setDoc(userDocRef, sanitized, { merge: true });
       console.log('✅ [FIRESTORE] Dados sincronizados com sucesso na nuvem!');
+      setSaveError(null);
+      return true;
     } catch (error) {
       console.error('❌ [FIRESTORE] Falha ao sincronizar dados com o Firebase:', error);
+      // H10: erro visível; a próxima mudança de estado tenta salvar de novo.
+      setSaveError('Falha ao sincronizar seus dados com a nuvem. Suas alterações estão salvas neste aparelho e serão enviadas novamente automaticamente — ou toque em "Tentar salvar agora".');
+      return false;
     }
   }, [userId, cleanForFirestore]);
 
+  // Mantém sempre a versão mais recente dos dados para o flush de saída (M32d).
   useEffect(() => {
-    const handler = setTimeout(() => {
+    latestDataRef.current = { ingredients, packaging, equipment, recipes, fillings, settings, receipts, purchaseOrders, priceChangeAlerts };
+  });
+
+  // Nova tentativa manual de salvamento (banner de erro H10).
+  const retrySaveNow = useCallback(async () => {
+    if (!latestDataRef.current) return;
+    const ok = await saveData(latestDataRef.current);
+    if (ok) lastSavedSnapshotRef.current = JSON.stringify(latestDataRef.current);
+  }, [saveData]);
+
+  useEffect(() => {
+    const handler = setTimeout(async () => {
         if (userId && initialLoadComplete.current) {
-            saveData({ ingredients, packaging, equipment, recipes, fillings, settings, receipts, purchaseOrders, priceChangeAlerts });
+            const current = { ingredients, packaging, equipment, recipes, fillings, settings, receipts, purchaseOrders, priceChangeAlerts };
+            const snapshot = JSON.stringify(current);
+            // H11: sem mudança real desde o load/último save, não há nada a salvar
+            // (antes, todo login reescrevia o documento inteiro 1,5 s depois).
+            if (!hasAppDataChanged(snapshot, lastSavedSnapshotRef.current)) return;
+            const ok = await saveData(current);
+            if (ok) lastSavedSnapshotRef.current = snapshot;
         }
     }, 1500);
     return () => clearTimeout(handler);
   }, [ingredients, packaging, equipment, recipes, fillings, settings, receipts, purchaseOrders, priceChangeAlerts, userId, saveData]);
+
+  // M32d: flush do autosave ao sair/fechar a aba (best-effort — o navegador pode
+  // não aguardar a escrita assíncrona; o retry automático na próxima mudança cobre o resto).
+  useEffect(() => {
+    const flush = () => {
+      if (!userId || !initialLoadComplete.current || !latestDataRef.current) return;
+      if (hasAppDataChanged(JSON.stringify(latestDataRef.current), lastSavedSnapshotRef.current)) {
+        void saveData(latestDataRef.current);
+      }
+    };
+    window.addEventListener('beforeunload', flush);
+    return () => window.removeEventListener('beforeunload', flush);
+  }, [userId, saveData]);
   
   const ingredientsWithFillings = useMemo(() => {
+    // (L32) Sem filtro por rendimento líquido: recheio com rendimento 0 não é
+    // "excluído" — o custo dele é 0 com aviso (guarda em costCalculator).
     const fillingsAsIngredients: Ingredient[] = fillings
-      .filter(f => calculateCosts(f, ingredients, packaging, settings, 'filling').netYieldAmount > 0)
       .map(filling => {
         const costs = calculateCosts(filling, ingredients, packaging, settings, 'filling');
         return {
@@ -333,6 +495,28 @@ const App: React.FC = () => {
       setPage('ingredients');
     }
   };
+
+  // H4: nomes das receitas/recheios que usam o item — os gerenciadores (pacote E2)
+  // consomem esta prop nos modais de confirmação de exclusão.
+  const findRecipesUsing = useCallback((itemId: string): string[] => {
+    return findRecipesUsingItem(itemId, recipes, fillings);
+  }, [recipes, fillings]);
+
+  // H3: excluir uma compra recalcula o preço vigente a partir da compra restante
+  // mais recente (antes, só filtrava o histórico e o preço antigo permanecia).
+  const handleDeletePurchase = (ingredientId: string, purchaseId: string) => {
+    setIngredients(prev => prev.map(i => {
+      if (i.id !== ingredientId) return i;
+      return recalculateIngredientFromHistory(i, i.history.filter(h => h.id !== purchaseId));
+    }));
+    // Mantém a tela de detalhes sincronizada (ingredientToView é uma cópia do item).
+    if (ingredientToView?.id === ingredientId) {
+      setIngredientToView(recalculateIngredientFromHistory(ingredientToView, ingredientToView.history.filter(h => h.id !== purchaseId)));
+    }
+  };
+  // H3 (verificado): embalagens e equipamentos não têm histórico de compras
+  // (types.ts: Packaging/Equipment não têm `history`), então não há handler
+  // análogo de exclusão de compra para eles.
 
   const handleSaveIngredient = (ingredient: Ingredient) => {
     const wasEditing = !!ingredientToEdit;
@@ -454,7 +638,10 @@ const App: React.FC = () => {
     }
   };
 
-  const handleLogout = () => signOut(auth).catch(console.error);
+  const handleLogout = () => signOut(auth).catch((err) => {
+    console.error('Falha ao sair:', err);
+    setLogoutError('Não foi possível sair. Verifique a conexão e tente novamente.');
+  });
   
   const handleUserUpdate = async (updatedData: any) => {
     if (!activeUser) return;
@@ -481,12 +668,18 @@ const App: React.FC = () => {
     const currentTrialEnd = activeUser.trialEndsAt ? activeUser.trialEndsAt.toDate() : new Date();
     const newTrialEnd = new Date(currentTrialEnd.getTime() + 1 * 24 * 60 * 60 * 1000);
     const newTrialTimestamp = Timestamp.fromDate(newTrialEnd);
-    setActiveUser(prev => prev ? {...prev, paymentConfirmationClicked: true, trialEndsAt: newTrialTimestamp} : null);
-    setShowSubscriptionFlow(false);
     try {
+        // M32b: aguardar o updateDoc ANTES de atualizar o estado local — se a
+        // escrita falhar, o app não mostra um trial estendido que não existe.
         await updateDoc(doc(db, "users", activeUser.id), { paymentConfirmationClicked: true, trialEndsAt: newTrialTimestamp });
         await addDoc(collection(db, 'action_history'), { timestamp: Timestamp.now(), actionType: 'USER_CONFIRMED_PAYMENT', description: `Usuário '${activeUser.name}' confirmou o pagamento.`, userId: activeUser.id, userName: activeUser.name });
-    } catch (error) { console.error(error); }
+        setActiveUser(prev => prev ? {...prev, paymentConfirmationClicked: true, trialEndsAt: newTrialTimestamp} : null);
+        setShowSubscriptionFlow(false);
+        setPaymentError(null);
+    } catch (error) {
+        console.error(error);
+        setPaymentError('Não foi possível confirmar o pagamento. Verifique sua conexão e tente novamente — nenhum dia extra foi aplicado.');
+    }
   };
 
   const handleSavePurchaseOrder = (order: PurchaseOrder) => {
@@ -542,11 +735,11 @@ const App: React.FC = () => {
           />
         );
       case 'ingredients':
-        return <IngredientManager ingredients={ingredients} onAddNew={handleAddNewIngredient} onEdit={handleEditIngredient} onDelete={handleDeleteIngredient} onViewDetails={handleViewIngredientDetails} onImport={setIngredients} highlightedId={highlightedIngredientId} onHighlightComplete={() => setHighlightedIngredientId(null)} onDuplicate={(i) => handleSaveIngredient({...i, id: Date.now().toString(), name: i.name + ' (Cópia)'})} />;
+        return <IngredientManager ingredients={ingredients} onAddNew={handleAddNewIngredient} onEdit={handleEditIngredient} onDelete={handleDeleteIngredient} onViewDetails={handleViewIngredientDetails} onImport={setIngredients} highlightedId={highlightedIngredientId} onHighlightComplete={() => setHighlightedIngredientId(null)} findRecipesUsing={findRecipesUsing} onDuplicate={(i) => handleSaveIngredient({...i, id: generateUniqueId('ing'), name: i.name + ' (Cópia)', history: i.history.map(p => ({...p, id: generateUniqueId('purch')}))})} />;
       case 'packaging':
-        return <PackagingManager packaging={packaging} onAddNew={handleAddNewPackaging} onEdit={handleEditPackaging} onDelete={handleDeletePackaging} onImport={setPackaging} onDuplicate={(p) => handleSavePackaging({...p, id: Date.now().toString(), name: p.name + ' (Cópia)'})} />;
+        return <PackagingManager packaging={packaging} onAddNew={handleAddNewPackaging} onEdit={handleEditPackaging} onDelete={handleDeletePackaging} onImport={setPackaging} findRecipesUsing={findRecipesUsing} onDuplicate={(p) => handleSavePackaging({...p, id: generateUniqueId('pkg'), name: p.name + ' (Cópia)'})} />;
       case 'equipment':
-        return <EquipmentManager equipment={equipment} onAddNew={handleAddNewEquipment} onEdit={handleEditEquipment} onDelete={handleDeleteEquipment} onImport={setEquipment} onDuplicate={(e) => handleSaveEquipment({...e, id: Date.now().toString(), name: e.name + ' (Cópia)'})} />;
+        return <EquipmentManager equipment={equipment} onAddNew={handleAddNewEquipment} onEdit={handleEditEquipment} onDelete={handleDeleteEquipment} onImport={setEquipment} findRecipesUsing={findRecipesUsing} onDuplicate={(e) => handleSaveEquipment({...e, id: generateUniqueId('equip'), name: e.name + ' (Cópia)'})} />;
       case 'recipes':
         return (
           <Recipes
@@ -560,12 +753,14 @@ const App: React.FC = () => {
             packagingItems={packaging}
             settings={settings}
             onImport={setRecipes}
-            onDuplicate={(r) => handleSaveRecipe({...r, id: Date.now().toString(), name: r.name + ' (Cópia)'})}
+            fillings={fillings}
+            findRecipesUsing={findRecipesUsing}
+            onDuplicate={(r) => handleSaveRecipe({...r, id: generateUniqueId('recipe'), name: r.name + ' (Cópia)'})}
             onGeneratePurchaseOrder={handleGeneratePurchaseOrderFromRecipes}
           />
         );
       case 'fillings':
-        return <Recipes recipes={fillings} type="filling" onAddNew={handleAddNewFilling} onEdit={handleEditFilling} onDelete={handleDeleteFilling} onViewDetails={handleViewFillingDetails} ingredients={ingredients} packagingItems={packaging} settings={settings} onImport={setFillings} onDuplicate={(f) => handleSaveFilling({...f, id: Date.now().toString(), name: f.name + ' (Cópia)'})} />;
+        return <Recipes recipes={fillings} type="filling" onAddNew={handleAddNewFilling} onEdit={handleEditFilling} onDelete={handleDeleteFilling} onViewDetails={handleViewFillingDetails} ingredients={ingredients} packagingItems={packaging} settings={settings} onImport={setFillings} findRecipesUsing={findRecipesUsing} onDuplicate={(f) => handleSaveFilling({...f, id: generateUniqueId('filling'), name: f.name + ' (Cópia)'})} />;
       case 'settings':
         return <Settings settings={settings} onUpdateSettings={setSettings} user={activeUser!} onUserUpdate={handleUserUpdate} />;
       case 'support':
@@ -585,7 +780,7 @@ const App: React.FC = () => {
       case 'equipment-form':
         return <EquipmentForm onSave={handleSaveEquipment} onCancel={() => setPage('equipment')} equipmentToEdit={equipmentToEdit} />;
       case 'ingredient-details':
-        return ingredientToView ? <IngredientDetails ingredient={ingredientToView} onEdit={handleStartAddPurchase} onDelete={handleDeleteIngredient} onDeletePurchase={(id, pid) => setIngredients(prev => prev.map(i => i.id === id ? {...i, history: i.history.filter(h => h.id !== pid)} : i))} onClose={() => setPage('ingredients')} /> : null;
+        return ingredientToView ? <IngredientDetails ingredient={ingredientToView} onEdit={handleStartAddPurchase} onDelete={handleDeleteIngredient} onDeletePurchase={handleDeletePurchase} onClose={() => setPage('ingredients')} /> : null;
       default: return <div>Página não encontrada</div>;
     }
   };
@@ -617,6 +812,22 @@ const App: React.FC = () => {
   if (authLoading) return <div className="bg-rose-50 dark:bg-gray-900 min-h-screen flex items-center justify-center"><h1 className="font-display text-4xl font-bold text-brand-primary animate-pulse">Precify</h1></div>;
 
   if (!activeUser) {
+    // H12: erro de rede no login mostra esta tela com retry — sem deslogar.
+    if (authError) {
+      return (
+        <div className="bg-rose-50 dark:bg-gray-900 min-h-screen flex flex-col items-center justify-center px-4 text-center">
+          <h1 className="font-display text-4xl font-bold text-brand-primary">Precify</h1>
+          <p className="mt-4 text-brand-light-text dark:text-gray-300 max-w-md">{authError}</p>
+          <button
+            onClick={() => { setAuthError(null); setAuthLoading(true); setAuthRetryTick((t) => t + 1); }}
+            className="mt-6 px-5 py-2.5 rounded-xl bg-brand-primary text-white text-sm font-semibold shadow-md hover:opacity-90 transition"
+          >
+            Tentar novamente
+          </button>
+          <button onClick={() => { setAuthError(null); setView('landing'); }} className="mt-3 text-sm text-brand-light-text dark:text-gray-400 underline">Voltar para o início</button>
+        </div>
+      );
+    }
     if (view === 'landing') return <LandingPage onNavigateToRegister={() => setView('register')} onNavigateToLogin={() => setView('login')} />;
     if (view === 'register') return <RegistrationPage onRegisterSuccess={setActiveUser} onNavigateToLogin={() => setView('login')} globalConfig={globalConfig} />;
     return <LoginPage onNavigateToLanding={() => setView('landing')} onNavigateToRegister={() => setView('register')} globalConfig={globalConfig} />;
@@ -624,13 +835,36 @@ const App: React.FC = () => {
 
   if (isAdminMode) return <AdminDashboard onLogout={handleLogout} currentUser={activeUser} onGoToApp={() => setIsAdminMode(false)} globalConfig={globalConfig} />;
 
-  if (showSubscriptionFlow) return <><SubscriptionPage user={activeUser} onPaymentConfirmationClick={handleUserPaymentConfirmation} onLogout={handleLogout} globalConfig={globalConfig} />{showFeedbackModal && <FeedbackModal onSubmit={handleFeedbackSubmit} loading={isSubmittingFeedback} />}</>;
+  if (showSubscriptionFlow) return <>{paymentError && (
+    <div role="alert" className="fixed top-3 left-1/2 -translate-x-1/2 z-50 max-w-md w-[calc(100%-2rem)] p-3 rounded-2xl bg-red-50 border border-red-200 text-red-800 text-sm flex items-center gap-3 shadow-lg">
+      <span className="flex-1">{paymentError}</span>
+      <button onClick={() => setPaymentError(null)} className="font-bold px-1" aria-label="Fechar aviso">×</button>
+    </div>
+  )}<SubscriptionPage user={activeUser} onPaymentConfirmationClick={handleUserPaymentConfirmation} onLogout={handleLogout} globalConfig={globalConfig} />{showFeedbackModal && <FeedbackModal onSubmit={handleFeedbackSubmit} loading={isSubmittingFeedback} />}</>;
 
   if (dataLoading) return <div className="bg-rose-50 dark:bg-gray-900 min-h-screen flex flex-col items-center justify-center"><h1 className="font-display text-4xl font-bold text-brand-primary animate-pulse">Precify</h1><p className="mt-4 text-brand-light-text">Carregando seus dados...</p></div>;
 
   return (
     <div className="bg-rose-50 dark:bg-gray-900 min-h-screen text-brand-text dark:text-gray-200 font-sans transition-colors pb-12">
       <div className="container mx-auto px-3 sm:px-6 py-4 sm:py-8">
+        {loadError && (
+          <div role="alert" className="mb-4 p-4 rounded-2xl bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-200 text-sm flex flex-wrap items-center gap-3">
+            <span className="flex-1 min-w-[200px]">{loadError}</span>
+            <button onClick={() => setLoadAttempt((a) => a + 1)} className="px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 transition">Tentar novamente</button>
+          </div>
+        )}
+        {saveError && (
+          <div role="alert" className="mb-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-sm flex flex-wrap items-center gap-3">
+            <span className="flex-1 min-w-[200px]">{saveError}</span>
+            <button onClick={() => void retrySaveNow()} className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition">Tentar salvar agora</button>
+          </div>
+        )}
+        {logoutError && (
+          <div role="alert" className="mb-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-sm flex flex-wrap items-center gap-3">
+            <span className="flex-1 min-w-[200px]">{logoutError}</span>
+            <button onClick={() => setLogoutError(null)} className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition">Fechar</button>
+          </div>
+        )}
         <header className="flex justify-between items-center mb-6 flex-wrap gap-3">
           <div className="flex items-center gap-3">
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-brand-primary">Precify</h1>
