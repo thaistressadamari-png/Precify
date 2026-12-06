@@ -7,7 +7,8 @@
     "dev": "tsx server.ts",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:qr": "tsx scripts/test-qr-fallback.ts"
   },
   "dependencies": {
     "@google/genai": "^2.18.0",
@@ -17,7 +18,8 @@
     "html5-qrcode": "^2.3.8",
     "jsqr": "^1.4.0",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "zxing-wasm": "^3.1.8"
   },
   "devDependencies": {
     "@types/cors": "^2.8.19",

@@ -1,4 +1,5 @@
 import jsQR from 'jsqr';
+import { decodeQrWithZxingFromCanvas } from './qrZxing';
 import type { Ingredient, Packaging, InvoiceReceipt, InvoicePurchaseItem, Unit, PackagingUnit } from '../types';
 
 export interface ParsedReceiptData {
@@ -106,7 +107,7 @@ export const scanQrFromImage = async (imageFileOrBase64: File | string): Promise
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'Anonymous';
-    img.onload = () => {
+    img.onload = async () => {
       try {
         const originalWidth = img.width;
         const originalHeight = img.height;
@@ -173,6 +174,43 @@ export const scanQrFromImage = async (imageFileOrBase64: File | string): Promise
               return;
             }
           }
+        }
+
+        // Pass 4 (fallback): ZXing WASM. O jsQR falha em fotos reais de cupom
+        // quando o QR é pequeno na foto, está inclinado ou em papel amassado
+        // — o ZXing C++ lê esses QRs, mas precisa de recortes (imagem inteira,
+        // rodapé e tiles sobrepostos), porque na foto inteira o QR ocupa uma
+        // fração muito pequena. Usa a imagem em resolução original (limitada
+        // a 2000px) e só roda depois que todas as tentativas jsQR falharam.
+        // Se o WASM não carregar (offline etc.), retorna null como antes.
+        try {
+          const maxDim = 2000;
+          let fw = originalWidth;
+          let fh = originalHeight;
+          if (fw > maxDim || fh > maxDim) {
+            if (fw > fh) {
+              fh = Math.round((fh * maxDim) / fw);
+              fw = maxDim;
+            } else {
+              fw = Math.round((fw * maxDim) / fh);
+              fh = maxDim;
+            }
+          }
+          const fullCanvas = document.createElement('canvas');
+          fullCanvas.width = fw;
+          fullCanvas.height = fh;
+          const fullCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
+          if (fullCtx) {
+            fullCtx.drawImage(img, 0, 0, fw, fh);
+            const foundZxing = await decodeQrWithZxingFromCanvas(fullCanvas);
+            if (foundZxing) {
+              console.log('✅ [QR SCANNER] QR Code decodificado via fallback ZXing.');
+              resolve(foundZxing);
+              return;
+            }
+          }
+        } catch (zxErr) {
+          console.warn('Fallback ZXing indisponível:', zxErr);
         }
 
         resolve(null);

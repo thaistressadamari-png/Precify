@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import jsQR from 'jsqr';
+import { decodeQrWithZxingImageData } from '../services/qrZxing';
 import { XMarkIcon } from './icons/XMarkIcon';
 import { CameraIcon } from './icons/CameraIcon';
 import { QrCodeIcon } from './icons/QrCodeIcon';
@@ -38,6 +39,12 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationFrameId = useRef<number | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
+  // Fallback ZXing ao vivo: no máximo 1 tentativa a cada ~1,5s e nunca duas
+  // em paralelo, para não travar o loop da câmera. qrFoundRef evita
+  // disparar onScanSuccess duas vezes (jsQR + ZXing no mesmo frame).
+  const zxingBusyRef = useRef(false);
+  const lastZxingAttemptRef = useRef(0);
+  const qrFoundRef = useRef(false);
 
   // Lock body scroll when camera modal is active
   useEffect(() => {
@@ -147,9 +154,29 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
     }
   };
 
-  // Continuous QR scan loop using jsQR
+  // Caminho único de sucesso de leitura (jsQR ou fallback ZXing)
+  const handleQrFound = useCallback((decodedText: string, source: 'jsQR' | 'ZXing') => {
+    if (qrFoundRef.current) return;
+    qrFoundRef.current = true;
+    console.log(`📷 [CAMERA MODAL] QR Code detectado em vídeo (${source}):`, decodedText);
+    setScannedCodeFeedback(decodedText);
+    try {
+      if (navigator.vibrate) {
+        navigator.vibrate([100, 50, 100]);
+      }
+    } catch (e) {
+      // ignore
+    }
+
+    setTimeout(() => {
+      stopStream();
+      onScanSuccess(decodedText);
+    }, 300);
+  }, [onScanSuccess, stopStream]);
+
+  // Continuous QR scan loop using jsQR, com fallback ZXing throttled
   const scanQrFrame = useCallback(() => {
-    if (!videoRef.current || !canvasRef.current || mode !== 'qrcode') {
+    if (!videoRef.current || !canvasRef.current || mode !== 'qrcode' || qrFoundRef.current) {
       return;
     }
 
@@ -178,32 +205,39 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
 
         if (code && code.data && code.data.trim().length > 0) {
           // Found QR Code!
-          console.log('📷 [CAMERA MODAL] QR Code detectado em vídeo:', code.data);
-          setScannedCodeFeedback(code.data);
-          try {
-            if (navigator.vibrate) {
-              navigator.vibrate([100, 50, 100]);
-            }
-          } catch (e) {
-            // ignore
-          }
-
-          setTimeout(() => {
-            stopStream();
-            onScanSuccess(code.data);
-          }, 300);
+          handleQrFound(code.data, 'jsQR');
           return;
+        }
+
+        // Fallback ZXing (WASM): o jsQR falha em QR pequeno, inclinado ou
+        // em papel amassado. Roda no máximo 1x a cada 1,5s, sobre uma cópia
+        // do frame (o canvas é reutilizado pelo loop), e nunca em paralelo.
+        // Se o WASM não carregar, nada acontece — o loop jsQR continua.
+        const now = Date.now();
+        if (!zxingBusyRef.current && now - lastZxingAttemptRef.current >= 1500) {
+          lastZxingAttemptRef.current = now;
+          zxingBusyRef.current = true;
+          const snapshot = ctx.getImageData(0, 0, w, h);
+          void decodeQrWithZxingImageData(snapshot).then((zxingText) => {
+            zxingBusyRef.current = false;
+            if (zxingText) {
+              handleQrFound(zxingText, 'ZXing');
+            }
+          });
         }
       }
     }
 
     // Continue scanning next animation frame
     animationFrameId.current = requestAnimationFrame(scanQrFrame);
-  }, [mode, onScanSuccess, stopStream]);
+  }, [mode, handleQrFound]);
 
   // Handle open/close and mode changes
   useEffect(() => {
     if (isOpen) {
+      qrFoundRef.current = false;
+      zxingBusyRef.current = false;
+      lastZxingAttemptRef.current = 0;
       if (mode !== 'manualKey') {
         startCamera(selectedDeviceId || undefined);
       } else {
