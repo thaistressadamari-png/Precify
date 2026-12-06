@@ -55,6 +55,13 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const [selectedMonth, setSelectedMonth] = useState<string>('all');
   const [selectedSupplier, setSelectedSupplier] = useState<string>('all');
 
+  // Evolução Mensal: estilo do gráfico aprovado (Barras é o padrão)
+  type ChartStyle = 'barras' | 'area' | 'linha';
+  const [chartStyle, setChartStyle] = useState<ChartStyle>('barras');
+  const [showChartAverage, setShowChartAverage] = useState(true);
+  const [showChartValues, setShowChartValues] = useState(true);
+  const [selectedChartMonthKey, setSelectedChartMonthKey] = useState<string | null>(null);
+
   // Date period filter state in exact requested order: "hoje, ontem, esse mês e personalizado" (default: "esse mês")
   type PeriodFilter = 'hoje' | 'ontem' | 'this_month' | 'custom';
   const [periodFilter, setPeriodFilter] = useState<PeriodFilter>('this_month');
@@ -285,6 +292,52 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   }, [monthlyStats, now]);
 
   const maxMonthValue = Math.max(...last6Months.map((m) => m.total), 100);
+
+  // --- Evolução Mensal (modelo aprovado): tudo calculado a partir dos cupons ---
+  // Média mensal = total histórico / meses com compras (> 0), como no app atual.
+  const monthlyAverage =
+    totalAllTime / Math.max(last6Months.filter((m) => m.total > 0).length, 1);
+  const periodTotal = last6Months.reduce((sum, m) => sum + m.total, 0);
+  const maxMonth = last6Months.reduce((best, m) => (m.total > best.total ? m : best), last6Months[0]);
+
+  // Escala dinâmica: degrau "redondo" (1 mil, 5 mil...) com teto acima do pico.
+  const chartStep =
+    maxMonthValue <= 5000 ? 1000 : maxMonthValue <= 25000 ? 5000 : maxMonthValue <= 100000 ? 20000 : 50000;
+  const chartCeiling = Math.max(chartStep, Math.ceil(maxMonthValue / chartStep) * chartStep);
+  const chartTicks = Array.from({ length: chartCeiling / chartStep + 1 }, (_, i) => i * chartStep);
+
+  // Geometria do gráfico SVG (sem dependências novas)
+  const CHART_W = 600;
+  const CHART_H = 260;
+  const PLOT_LEFT = 56;
+  const PLOT_RIGHT = 10;
+  const PLOT_TOP = 18;
+  const PLOT_BOTTOM = 36;
+  const plotW = CHART_W - PLOT_LEFT - PLOT_RIGHT;
+  const plotH = CHART_H - PLOT_TOP - PLOT_BOTTOM;
+  const chartY = (v: number) => PLOT_TOP + plotH * (1 - Math.min(v, chartCeiling) / chartCeiling);
+  const chartX = (i: number) => PLOT_LEFT + (plotW / last6Months.length) * i + plotW / last6Months.length / 2;
+
+  // Rótulo curto nas barras (ex.: R$ 1.080) — sem casas decimais para não sobrepor.
+  const formatShortCurrency = (v: number) => `R$ ${Math.round(v).toLocaleString('pt-BR')}`;
+  const formatTickLabel = (v: number) =>
+    v === 0 ? 'R$ 0' : v >= 1000 ? `R$ ${(v / 1000).toLocaleString('pt-BR')} mil` : formatCurrency(v);
+
+  // Mês selecionado no detalhe: padrão = mês de maior valor (como no modelo aprovado).
+  const selectedChartMonth =
+    last6Months.find((m) => m.key === selectedChartMonthKey) ?? maxMonth;
+  const selectedChartIndex = last6Months.findIndex((m) => m.key === selectedChartMonth.key);
+  const prevChartMonth = selectedChartIndex > 0 ? last6Months[selectedChartIndex - 1] : null;
+  const selectedChartShare =
+    periodTotal > 0 ? (selectedChartMonth.total / periodTotal) * 100 : 0;
+  const selectedChartVsAverage = selectedChartMonth.total - monthlyAverage;
+  const selectedChartVariation =
+    prevChartMonth && prevChartMonth.total > 0
+      ? ((selectedChartMonth.total - prevChartMonth.total) / prevChartMonth.total) * 100
+      : null;
+
+  const chartLinePoints = last6Months.map((m, i) => `${chartX(i)},${chartY(m.total)}`).join(' L ');
+  const chartAreaPath = `M ${chartLinePoints} L ${chartX(last6Months.length - 1)},${chartY(0)} L ${chartX(0)},${chartY(0)} Z`;
 
   // Filtered receipts list
   const filteredReceipts = useMemo(() => {
@@ -728,56 +781,403 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
               <span className="text-xs text-brand-light-text dark:text-gray-400">Valores em R$</span>
             </div>
 
-            {/* Custom Tailwind Bar Chart with Values on Top of Bars */}
-            <div className="w-full overflow-x-auto no-scrollbar pb-1">
-              <div className="h-48 sm:h-52 min-w-[300px] w-full flex items-end justify-between gap-2 sm:gap-3 pt-6 pb-2 px-1 border-b border-rose-100 dark:border-gray-700">
-                {last6Months.map((m) => {
-                  const heightPercent = maxMonthValue > 0 ? (m.total / maxMonthValue) * 100 : 0;
-                  const isCurrent = m.key === currentMonthKey;
+            {/* Resumo do período (modelo aprovado) */}
+            <div className="grid grid-cols-3 gap-2 sm:gap-3 mb-4">
+              <div className="bg-rose-50/70 dark:bg-gray-700/50 rounded-2xl px-3 py-2.5 min-w-0">
+                <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-brand-light-text dark:text-gray-400">
+                  Total no período
+                </p>
+                <p className="text-sm sm:text-base font-bold text-brand-text dark:text-white truncate">
+                  {formatCurrency(periodTotal)}
+                </p>
+                <p className="text-[10px] text-gray-400 truncate">
+                  {last6Months[0].label} – {last6Months[last6Months.length - 1].label}
+                </p>
+              </div>
+              <div className="bg-rose-50/70 dark:bg-gray-700/50 rounded-2xl px-3 py-2.5 min-w-0">
+                <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-brand-light-text dark:text-gray-400">
+                  Média mensal
+                </p>
+                <p className="text-sm sm:text-base font-bold text-brand-text dark:text-white truncate">
+                  {formatCurrency(monthlyAverage)}
+                </p>
+                <p className="text-[10px] text-gray-400 truncate">meses com compras</p>
+              </div>
+              <div className="bg-rose-50/70 dark:bg-gray-700/50 rounded-2xl px-3 py-2.5 min-w-0">
+                <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-brand-light-text dark:text-gray-400">
+                  Maior mês
+                </p>
+                <p className="text-sm sm:text-base font-bold text-brand-primary truncate">
+                  {formatCurrency(maxMonth.total)}
+                </p>
+                <p className="text-[10px] text-gray-400 truncate">{maxMonth.label}</p>
+              </div>
+            </div>
 
-                  return (
-                    <div key={m.key} className="flex-1 min-w-0 flex flex-col items-center justify-end h-full group">
-                      {/* Value displayed on top of the chart bar */}
-                      <span
-                        className={`text-[10px] sm:text-[11px] font-bold text-center whitespace-nowrap mb-1.5 transition-colors ${
-                          isCurrent ? 'text-brand-primary' : 'text-brand-text dark:text-gray-300'
-                        }`}
+            {/* Controles do gráfico: estilo + toggles */}
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div
+                className="flex rounded-xl bg-rose-50 dark:bg-gray-700 p-1 gap-1"
+                role="group"
+                aria-label="Estilo do gráfico"
+              >
+                {(
+                  [
+                    { key: 'barras', label: 'Barras' },
+                    { key: 'area', label: 'Área' },
+                    { key: 'linha', label: 'Linha' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    aria-pressed={chartStyle === opt.key}
+                    onClick={() => setChartStyle(opt.key)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                      chartStyle === opt.key
+                        ? 'bg-brand-primary text-white shadow-sm'
+                        : 'text-brand-light-text dark:text-gray-300 hover:bg-rose-100 dark:hover:bg-gray-600'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  aria-pressed={showChartAverage}
+                  onClick={() => setShowChartAverage((v) => !v)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                    showChartAverage
+                      ? 'bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200'
+                      : 'bg-rose-50 dark:bg-gray-700 text-brand-light-text dark:text-gray-300'
+                  }`}
+                >
+                  Média
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={showChartValues}
+                  onClick={() => setShowChartValues((v) => !v)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                    showChartValues
+                      ? 'bg-rose-100 dark:bg-rose-900/50 text-brand-primary dark:text-rose-200'
+                      : 'bg-rose-50 dark:bg-gray-700 text-brand-light-text dark:text-gray-300'
+                  }`}
+                >
+                  Valores
+                </button>
+              </div>
+            </div>
+
+            {/* Gráfico SVG: escala real com origem em zero, sem trilha rosa fixa */}
+            <svg
+              viewBox={`0 0 ${CHART_W} ${CHART_H}`}
+              className="w-full h-auto select-none"
+              role="img"
+              aria-label="Evolução mensal de compras dos últimos 6 meses"
+            >
+              <defs>
+                <linearGradient id="precifyBarGradient" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#FB7185" />
+                  <stop offset="100%" stopColor="#E11D48" />
+                </linearGradient>
+                <linearGradient id="precifyAreaFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#E11D48" stopOpacity="0.28" />
+                  <stop offset="100%" stopColor="#E11D48" stopOpacity="0" />
+                </linearGradient>
+              </defs>
+
+              {/* Grade + eixo Y */}
+              {chartTicks.map((t) => (
+                <g key={t}>
+                  <line
+                    x1={PLOT_LEFT}
+                    x2={CHART_W - PLOT_RIGHT}
+                    y1={chartY(t)}
+                    y2={chartY(t)}
+                    className="stroke-rose-100 dark:stroke-gray-700"
+                    strokeWidth={t === 0 ? 1.5 : 1}
+                  />
+                  <text
+                    x={PLOT_LEFT - 8}
+                    y={chartY(t) + 3.5}
+                    textAnchor="end"
+                    className="fill-gray-400 text-[10px] font-medium"
+                  >
+                    {formatTickLabel(t)}
+                  </text>
+                </g>
+              ))}
+
+              {/* Linha tracejada da média */}
+              {showChartAverage && monthlyAverage > 0 && (
+                <g>
+                  <line
+                    x1={PLOT_LEFT}
+                    x2={CHART_W - PLOT_RIGHT}
+                    y1={chartY(monthlyAverage)}
+                    y2={chartY(monthlyAverage)}
+                    stroke="#D97706"
+                    strokeWidth={1.5}
+                    strokeDasharray="6 4"
+                  />
+                  <rect
+                    x={CHART_W - PLOT_RIGHT - 102}
+                    y={Math.max(0, chartY(monthlyAverage) - 25)}
+                    width={102}
+                    height={17}
+                    rx={8.5}
+                    className="fill-amber-100 dark:fill-amber-900/60"
+                  />
+                  <text
+                    x={CHART_W - PLOT_RIGHT - 51}
+                    y={Math.max(0, chartY(monthlyAverage) - 25) + 12}
+                    textAnchor="middle"
+                    className="fill-amber-800 dark:fill-amber-200 text-[10px] font-bold"
+                  >
+                    média {formatShortCurrency(monthlyAverage)}
+                  </text>
+                </g>
+              )}
+
+              {/* Barras */}
+              {chartStyle === 'barras' &&
+                last6Months.map((m, i) => {
+                  const cx = chartX(i);
+                  const isSelected = m.key === selectedChartMonth.key;
+                  const isMax = m.key === maxMonth.key && m.total > 0;
+                  if (m.total <= 0) {
+                    return (
+                      <g
+                        key={m.key}
+                        onClick={() => setSelectedChartMonthKey(m.key)}
+                        className="cursor-pointer"
                       >
-                        {formatCurrency(m.total)}
-                      </span>
-
-                      {/* Bar */}
-                      <div className="w-full max-w-[44px] bg-rose-100 dark:bg-gray-700 rounded-t-lg overflow-hidden h-28 sm:h-32 flex items-end">
-                        <div
-                          style={{ height: `${Math.max(heightPercent, 4)}%` }}
-                          className={`w-full rounded-t-lg transition-all duration-500 ${
-                            isCurrent
-                              ? 'bg-gradient-to-t from-brand-primary to-rose-400 shadow-sm'
-                              : 'bg-rose-300 dark:bg-rose-900/60 hover:bg-brand-primary/80'
-                          }`}
+                        {showChartValues && (
+                          <text
+                            x={cx}
+                            y={chartY(0) - 16}
+                            textAnchor="middle"
+                            className="fill-gray-400 text-[10px] font-semibold"
+                          >
+                            sem compras
+                          </text>
+                        )}
+                        <rect
+                          x={cx - 22}
+                          y={chartY(0) - 5}
+                          width={44}
+                          height={5}
+                          rx={2.5}
+                          className="fill-rose-100 dark:fill-gray-700"
+                          stroke="#FDA4AF"
+                          strokeWidth={1}
+                          strokeDasharray="3 2"
                         />
-                      </div>
-
-                      {/* X-axis label */}
-                      <span
-                        className={`text-[10px] sm:text-[11px] font-semibold uppercase truncate text-center w-full mt-1.5 ${
-                          isCurrent ? 'text-brand-primary font-bold' : 'text-gray-400'
-                        }`}
-                      >
-                        {m.label}
-                      </span>
-                    </div>
+                        {isSelected && (
+                          <rect
+                            x={cx - 26}
+                            y={chartY(0) - 9}
+                            width={52}
+                            height={13}
+                            rx={6.5}
+                            fill="none"
+                            stroke="#E11D48"
+                            strokeWidth={1.5}
+                          />
+                        )}
+                      </g>
+                    );
+                  }
+                  return (
+                    <g
+                      key={m.key}
+                      onClick={() => setSelectedChartMonthKey(m.key)}
+                      className="cursor-pointer"
+                    >
+                      {showChartValues && (
+                        <text
+                          x={cx}
+                          y={chartY(m.total) - 7}
+                          textAnchor="middle"
+                          className="fill-brand-text dark:fill-gray-200 text-[11px] font-bold stroke-white dark:stroke-gray-800"
+                          style={{ paintOrder: 'stroke', strokeWidth: 3 }}
+                        >
+                          {formatShortCurrency(m.total)}
+                        </text>
+                      )}
+                      <rect
+                        x={cx - 22}
+                        y={chartY(m.total)}
+                        width={44}
+                        height={chartY(0) - chartY(m.total)}
+                        rx={6}
+                        fill={isMax ? 'url(#precifyBarGradient)' : '#FDA4AF'}
+                        stroke={isSelected ? '#E11D48' : 'none'}
+                        strokeWidth={isSelected ? 2 : 0}
+                      />
+                    </g>
                   );
                 })}
+
+              {/* Área / Linha */}
+              {(chartStyle === 'area' || chartStyle === 'linha') && (
+                <g>
+                  {chartStyle === 'area' && <path d={chartAreaPath} fill="url(#precifyAreaFill)" />}
+                  <path
+                    d={`M ${chartLinePoints}`}
+                    fill="none"
+                    stroke="#E11D48"
+                    strokeWidth={2.5}
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                  />
+                  {last6Months.map((m, i) => {
+                    const cx = chartX(i);
+                    const cy = chartY(m.total);
+                    const isSelected = m.key === selectedChartMonth.key;
+                    return (
+                      <g
+                        key={m.key}
+                        onClick={() => setSelectedChartMonthKey(m.key)}
+                        className="cursor-pointer"
+                      >
+                        {showChartValues && m.total > 0 && (
+                          <text
+                            x={cx}
+                            y={cy - 10}
+                            textAnchor="middle"
+                            className="fill-brand-text dark:fill-gray-200 text-[11px] font-bold stroke-white dark:stroke-gray-800"
+                            style={{ paintOrder: 'stroke', strokeWidth: 3 }}
+                          >
+                            {formatShortCurrency(m.total)}
+                          </text>
+                        )}
+                        {showChartValues && m.total <= 0 && (
+                          <text
+                            x={cx}
+                            y={cy - 10}
+                            textAnchor="middle"
+                            className="fill-gray-400 text-[10px] font-semibold"
+                          >
+                            sem compras
+                          </text>
+                        )}
+                        <circle
+                          cx={cx}
+                          cy={cy}
+                          r={isSelected ? 6 : 4}
+                          fill={m.total > 0 ? '#E11D48' : '#FFFFFF'}
+                          stroke={m.total > 0 ? '#FFFFFF' : '#E11D48'}
+                          strokeWidth={2}
+                        />
+                      </g>
+                    );
+                  })}
+                </g>
+              )}
+
+              {/* Eixo X */}
+              {last6Months.map((m, i) => (
+                <text
+                  key={m.key}
+                  x={chartX(i)}
+                  y={CHART_H - 14}
+                  textAnchor="middle"
+                  className={`text-[10px] sm:text-[11px] font-semibold uppercase ${
+                    m.key === currentMonthKey
+                      ? 'fill-brand-primary font-bold'
+                      : 'fill-gray-400'
+                  }`}
+                >
+                  {m.label}
+                </text>
+              ))}
+            </svg>
+
+            {/* Botões dos meses */}
+            <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Selecionar mês">
+              {last6Months.map((m) => (
+                <button
+                  key={m.key}
+                  type="button"
+                  aria-pressed={selectedChartMonth.key === m.key}
+                  onClick={() => setSelectedChartMonthKey(m.key)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold uppercase transition ${
+                    selectedChartMonth.key === m.key
+                      ? 'bg-brand-primary text-white shadow-sm'
+                      : 'bg-rose-50 dark:bg-gray-700 text-brand-light-text dark:text-gray-300 hover:bg-rose-100 dark:hover:bg-gray-600'
+                  }`}
+                >
+                  {m.label}
+                  {m.key === currentMonthKey ? ' • atual' : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Detalhe do mês selecionado */}
+          <div className="mt-3 bg-rose-50/70 dark:bg-gray-700/50 rounded-2xl px-4 py-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-display font-bold text-brand-text dark:text-rose-100 flex items-center gap-2 flex-wrap">
+                {selectedChartMonth.label.toUpperCase()}
+                {selectedChartMonth.key === currentMonthKey && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-brand-primary text-white">
+                    ATUAL
+                  </span>
+                )}
+                {selectedChartMonth.key === maxMonth.key && selectedChartMonth.total > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200">
+                    MAIOR MÊS
+                  </span>
+                )}
+              </p>
+              <p className="text-lg font-bold text-brand-primary whitespace-nowrap">
+                {formatCurrency(selectedChartMonth.total)}
+              </p>
+            </div>
+            <div className="mt-2 grid grid-cols-3 gap-2 text-center">
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-brand-light-text dark:text-gray-400">
+                  Do total
+                </p>
+                <p className="text-sm font-bold text-brand-text dark:text-gray-200">
+                  {selectedChartShare.toLocaleString('pt-BR', {
+                    minimumFractionDigits: 1,
+                    maximumFractionDigits: 1,
+                  })}
+                  %
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-brand-light-text dark:text-gray-400">
+                  Vs. média
+                </p>
+                <p className="text-sm font-bold text-brand-text dark:text-gray-200">
+                  {selectedChartVsAverage > 0
+                    ? `+ ${formatCurrency(selectedChartVsAverage)}`
+                    : selectedChartVsAverage < 0
+                      ? `− ${formatCurrency(Math.abs(selectedChartVsAverage))}`
+                      : formatCurrency(0)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-brand-light-text dark:text-gray-400">
+                  Variação
+                </p>
+                <p className="text-sm font-bold text-brand-text dark:text-gray-200">
+                  {selectedChartVariation === null
+                    ? '—'
+                    : `${selectedChartVariation >= 0 ? '▲' : '▼'} ${Math.abs(selectedChartVariation).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}%`}
+                </p>
               </div>
             </div>
           </div>
 
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-brand-light-text dark:text-gray-400">
+          <div className="mt-3 text-xs text-brand-light-text dark:text-gray-400">
             <span className="text-[11px]">💡 Atualizado a cada cupom importado</span>
-            <span className="font-semibold text-brand-text dark:text-gray-300 text-[11px]">
-              Média mensal: {formatCurrency(totalAllTime / Math.max(last6Months.filter(m => m.total > 0).length, 1))}
-            </span>
           </div>
         </div>
 
