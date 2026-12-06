@@ -8,7 +8,8 @@
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "lint": "tsc --noEmit",
-    "test:qr": "tsx scripts/test-qr-fallback.ts"
+    "test:qr": "tsx scripts/test-qr-fallback.ts",
+    "test:price-alerts": "tsx scripts/test-price-alerts.ts"
   },
   "dependencies": {
     "@google/genai": "^2.18.0",

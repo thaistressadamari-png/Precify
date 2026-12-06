@@ -15,6 +15,8 @@ import { formatCurrency } from './utils';
 import { CameraReceiptModal } from './CameraReceiptModal';
 import { ReviewReceiptModal } from './ReviewReceiptModal';
 import { ReceiptDetailsModal } from './ReceiptDetailsModal';
+import { buildPriceChangeAlerts } from '../services/priceChangeAlerts';
+import type { PriceChangeAlert } from '../types';
 import {
   parseReceiptImageWithGemini,
   parseNfceQrCode,
@@ -38,7 +40,8 @@ interface PurchasesManagerProps {
     newPackaging: Packaging[],
     updatedPackaging: Packaging[],
     newEquipment?: Equipment[],
-    updatedEquipment?: Equipment[]
+    updatedEquipment?: Equipment[],
+    priceChangeAlerts?: PriceChangeAlert[]
   ) => void;
 }
 
@@ -513,7 +516,21 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     updatedEquips?: Equipment[]
   ) => {
     onSaveReceipt(finalReceipt);
-    onBatchUpdateCatalog(newIngs, updatedIngs, newPkgs, updatedPkgs, newEquips, updatedEquips);
+    // Alertas de mudança de preço: comparam o preço cadastrado antes da nota
+    // com o preço novo. Preço igual não gera alerta (ver priceChangeAlerts.ts).
+    const priceChangeAlerts = buildPriceChangeAlerts({
+      updatedIngredients: updatedIngs,
+      currentIngredients: ingredients,
+      updatedPackaging: updatedPkgs,
+      currentPackaging: packaging,
+      updatedEquipment: updatedEquips || [],
+      currentEquipment: equipment,
+      date: finalReceipt.date,
+      supplier: finalReceipt.supplier,
+      receiptId: finalReceipt.id,
+      nfcNumber: finalReceipt.nfcNumber,
+    });
+    onBatchUpdateCatalog(newIngs, updatedIngs, newPkgs, updatedPkgs, newEquips, updatedEquips, priceChangeAlerts);
     setIsReviewModalOpen(false);
     setCurrentParsedReceipt(null);
   };

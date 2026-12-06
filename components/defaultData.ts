@@ -11,7 +11,6 @@ export const defaultSettings: AppSettings = {
   kwhPrice: 1.07,
   gasCanisterPrice: 120.00,
   taxPercentage: 6,
-  ingredientOutdatedDays: 45,
 };
 
 export const defaultRecipes: Recipe[] = [];
