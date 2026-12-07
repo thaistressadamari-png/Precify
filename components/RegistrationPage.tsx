@@ -22,6 +22,41 @@ export const formatPhone = (value: string) => {
   return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
 };
 
+// Telefone válido: ao menos 10 dígitos (fixo com DDD) após remover a
+// máscara. "119" (3 dígitos) é rejeitado; "(11) 3333-4444" (10) e
+// "(11) 99999-8888" (11) passam. Também usado em Settings.tsx.
+export const getPhoneDigits = (value: string): string => value.replace(/\D/g, '');
+export const isValidPhone = (value: string): boolean => getPhoneDigits(value).length >= 10;
+
+export interface RegistrationFormInput {
+  fullName: string;
+  phone: string;
+  password: string;
+  confirmPassword: string;
+}
+
+/**
+ * Valida os dados do cadastro antes de criar a conta. Retorna a mensagem de
+ * erro ou null quando válido. O nome é validado após `trim()` (nome só com
+ * espaços é rejeitado, mesmo padrão da validação de nome de ingrediente da
+ * rodada 1) e o telefone precisa ter ao menos 10 dígitos.
+ */
+export const validateRegistrationFormInput = (formData: RegistrationFormInput): string | null => {
+  if (!formData.fullName.trim()) {
+    return 'Por favor, informe seu nome completo.';
+  }
+  if (!isValidPhone(formData.phone)) {
+    return 'Informe um telefone válido com DDD (ao menos 10 dígitos).';
+  }
+  if (formData.password !== formData.confirmPassword) {
+    return 'As senhas não coincidem.';
+  }
+  if (formData.password.length < 6) {
+    return 'A senha deve ter pelo menos 6 caracteres.';
+  }
+  return null;
+};
+
 // M20: o setDoc pode falhar por instabilidade de rede — tenta até 3 vezes
 // com espera crescente antes de desistir.
 const setDocWithRetry = async (ref: Parameters<typeof setDoc>[0], data: Parameters<typeof setDoc>[1], attempts = 3): Promise<void> => {
@@ -76,13 +111,10 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    
-    if (formData.password !== formData.confirmPassword) {
-        setError('As senhas não coincidem.');
-        return;
-    }
-    if (formData.password.length < 6) {
-        setError('A senha deve ter pelo menos 6 caracteres.');
+
+    const validationError = validateRegistrationFormInput(formData);
+    if (validationError) {
+        setError(validationError);
         return;
     }
 

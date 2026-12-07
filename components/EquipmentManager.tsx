@@ -38,6 +38,9 @@ const isFiniteNumber = (value: unknown): value is number =>
  * indicando o item (posição e nome, quando houver) e o campo problemático.
  * Um único item malformado rejeita o arquivo inteiro, em vez de salvar e quebrar a página.
  * ("quantity" é opcional no arquivo — quando ausente, o app assume 1.)
+ * Preço 0 é permitido (equipamento ganho/brinde — o EquipmentForm aceita
+ * R$ 0); só valores negativos são rejeitados. A quantidade, quando
+ * informada, precisa ser maior que zero.
  */
 export const validateImportedEquipment = (parsedData: unknown): string | null => {
   if (!Array.isArray(parsedData)) {
@@ -54,7 +57,9 @@ export const validateImportedEquipment = (parsedData: unknown): string | null =>
     if (!isNonEmptyString(equip.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
     if (!isNonEmptyString(equip.name)) return `${label}: campo "name" ausente ou inválido.`;
     if (!isFiniteNumber(equip.price)) return `${label} "${equip.name}": campo "price" ausente ou inválido.`;
+    if (equip.price < 0) return `${label} "${equip.name}": campo "price" não pode ser negativo (valor: ${equip.price}).`;
     if (equip.quantity !== undefined && !isFiniteNumber(equip.quantity)) return `${label} "${equip.name}": campo "quantity" inválido.`;
+    if (equip.quantity !== undefined && equip.quantity <= 0) return `${label} "${equip.name}": campo "quantity" deve ser maior que zero (valor: ${equip.quantity}).`;
     if (equip.supplier !== undefined && typeof equip.supplier !== 'string') return `${label} "${equip.name}": campo "supplier" inválido.`;
     if (equip.purchaseDate !== undefined && typeof equip.purchaseDate !== 'string') return `${label} "${equip.name}": campo "purchaseDate" inválido.`;
     if (equip.notes !== undefined && typeof equip.notes !== 'string') return `${label} "${equip.name}": campo "notes" inválido.`;

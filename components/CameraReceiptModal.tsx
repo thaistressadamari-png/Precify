@@ -364,6 +364,15 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
     stopStream();
     // If it's a 44 digit key, construct the SP QR Code query URL for direct extraction
     if (clean.length === 44 && clean.startsWith('35')) {
+      // M12 parcial (rodada 2): a chave digitada NÃO traz o código do QR
+      // (hash) — só o QR impresso no cupom tem. Sem ele a URL gerada fica
+      // `...?p=<chave>|2|1|1|` (hash vazio) e a SEFAZ rejeita a consulta.
+      // Avisar ANTES de tentar, para a usuária preferir "Colar Texto" ou
+      // a foto do cupom em vez de descobrir só após a falha.
+      const proceedWithoutQrHash = confirm(
+        'Esta chave não inclui o código do QR (o hash que só existe no QR Code impresso no cupom).\n\nSem ele, a SEFAZ costuma rejeitar a consulta automática por esta chave.\n\nPrefira a aba "Colar Texto" (cole o texto da consulta da SEFAZ) ou fotografe o cupom.\n\nDeseja tentar a consulta por esta chave mesmo assim?'
+      );
+      if (!proceedWithoutQrHash) return;
       const generatedUrl = `https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaQRCode.aspx?p=${clean}|2|1|1|`;
       console.log('🔄 [CAMERA MODAL] Chave de 44 dígitos convertida para URL SP:', generatedUrl);
       onScanSuccess(generatedUrl);
@@ -530,6 +539,7 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
                   <ul className="list-disc pl-4 space-y-0.5 mt-1">
                     <li>Suba o <strong>print/foto da tela</strong> do site da SEFAZ em <strong>“Carregar foto da galeria”</strong> (no rodapé deste modal)</li>
                     <li>Ou copie e cole o texto na aba <strong>Colar Texto</strong></li>
+                    <li>A chave digitada não traz o código do QR — a consulta automática por ela pode ser rejeitada pela SEFAZ; prefira <strong>Colar Texto</strong> ou a foto do cupom</li>
                   </ul>
                 </div>
               </div>

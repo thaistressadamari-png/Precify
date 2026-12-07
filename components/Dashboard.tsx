@@ -60,8 +60,11 @@ export const findMissingItems = ({
     if (visited.has(filling.id)) return false;
     visited.add(filling.id);
 
+    // Dado legado no Firestore pode não ter `ingredientSections`,
+    // `ingredients` ou `packaging` — guardas `?? []` (mesmo padrão do
+    // L33 no costCalculator) para não derrubar o Dashboard (tela inicial).
     const hasMissingIngredient = filling.ingredientSections?.some((section) =>
-      section.ingredients.some((recipeIng) => {
+      (section.ingredients ?? []).some((recipeIng) => {
         if (recipeIng.ingredientId.startsWith('filling-')) {
           const nestedId = recipeIng.ingredientId.replace('filling-', '');
           const nested = fillings.find((f) => f.id === nestedId);
@@ -71,7 +74,7 @@ export const findMissingItems = ({
         return !ingredients.find((ing) => ing.id === recipeIng.ingredientId);
       })
     );
-    const hasMissingPackaging = filling.packaging.some(
+    const hasMissingPackaging = (filling.packaging ?? []).some(
       (recipePkg) => !packaging.find((pkg) => pkg.id === recipePkg.packagingId)
     );
     return Boolean(hasMissingIngredient || hasMissingPackaging);
@@ -82,13 +85,13 @@ export const findMissingItems = ({
 
   const recipeHasMissingItems = (recipe: Recipe): boolean => {
     const hasMissingIngredient = recipe.ingredientSections?.some((section) =>
-      section.ingredients.some((recipeIng) => {
+      (section.ingredients ?? []).some((recipeIng) => {
         // Recheio quebrado contamina a receita que o usa (M3).
         if (brokenFillingIds.has(recipeIng.ingredientId)) return true;
         return !ingredientsWithFillings.find((ing) => ing.id === recipeIng.ingredientId);
       })
     );
-    const hasMissingPackaging = recipe.packaging.some(
+    const hasMissingPackaging = (recipe.packaging ?? []).some(
       (recipePkg) => !packaging.find((pkg) => pkg.id === recipePkg.packagingId)
     );
     return Boolean(hasMissingIngredient || hasMissingPackaging);

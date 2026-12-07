@@ -45,20 +45,27 @@ function addWarning(warnings: string[], message: string): void {
  * Rendimento líquido de uma receita/recheio: rendimento bruto descontada a
  * evaporação (mesma fórmula de costCalculator.ts). É o que de fato fica
  * disponível para uso depois do preparo.
+ * Evaporação travada em 0–100% (mesmo padrão do costCalculator): dado
+ * legado/JSON com evaporação negativa não pode inflar o rendimento.
  */
 function getNetYieldAmount(recipe: Recipe): number {
-  const evaporation = recipe.evaporationPercentage || 0;
+  const evaporation = Math.min(100, Math.max(0, recipe.evaporationPercentage || 0));
   return (recipe.yieldAmount || 0) * (1 - evaporation / 100);
 }
 
 /**
- * Desdobra os ingredientes de uma receita, incluindo recheios compostos
+ * Desdobra os ingredientes de uma receita, incluindo recheios compostos.
+ * `visitedFillings` é o caminho de recheios já abertos nesta cadeia:
+ * recheio auto-referente (ou A↔B) via import JSON é ignorado com aviso em
+ * vez de estourar a pilha. O conjunto é de caminho (o id sai ao voltar),
+ * então o mesmo recheio usado em dois galhos diferentes continua valendo.
  */
 function extractIngredientsFromRecipe(
   recipe: Recipe,
   multiplier: number,
   allFillings: Recipe[],
-  warnings: string[] = []
+  warnings: string[] = [],
+  visitedFillings: Set<string> = new Set(),
 ): ConsolidatedRawItem[] {
   const result: ConsolidatedRawItem[] = [];
 
@@ -72,7 +79,14 @@ function extractIngredientsFromRecipe(
         const matchingFilling = allFillings.find(f => f.id === fillingId);
 
         if (!matchingFilling) {
-          addWarning(warnings, `Recheio "${fillingId}" usado em "${recipe.name}" não foi encontrado — item ignorado na lista de compras.`);
+          addWarning(warnings, `Recheio com identificador "${fillingId}" usado em "${recipe.name}" não foi encontrado — item ignorado na lista de compras.`);
+          return;
+        }
+
+        // Referência circular (recheio que contém a si mesmo, direta ou
+        // indiretamente): ignorar com aviso, nunca recursão infinita.
+        if (visitedFillings.has(fillingId)) {
+          addWarning(warnings, `Recheio "${matchingFilling.name}" contém uma referência circular a si mesmo — item ignorado na lista de compras.`);
           return;
         }
 
@@ -95,7 +109,9 @@ function extractIngredientsFromRecipe(
         }
 
         const fillingProportion = amountInYieldUnit / netYield;
-        const subItems = extractIngredientsFromRecipe(matchingFilling, fillingProportion, allFillings, warnings);
+        visitedFillings.add(fillingId);
+        const subItems = extractIngredientsFromRecipe(matchingFilling, fillingProportion, allFillings, warnings, visitedFillings);
+        visitedFillings.delete(fillingId);
         result.push(...subItems);
         return;
       }
@@ -156,7 +172,10 @@ export function generatePurchaseOrder(
         // Unidades incompatíveis (ex.: 2 un + 100 g): nunca somar os valores
         // brutos — cria uma linha separada por unidade e avisa.
         entries.push({ amount: raw.amount, unit: raw.unit });
-        addWarning(warnings, `Ingrediente "${raw.ingredientId}" aparece em unidades incompatíveis — criado um item separado por unidade na lista de compras.`);
+        const catalogName = catalogIngredients.find(i => i.id === raw.ingredientId)?.name;
+        addWarning(warnings, catalogName
+          ? `Ingrediente "${catalogName}" aparece em unidades incompatíveis — criado um item separado por unidade na lista de compras.`
+          : `Ingrediente com identificador "${raw.ingredientId}" aparece em unidades incompatíveis — criado um item separado por unidade na lista de compras.`);
       }
     });
   });
@@ -181,7 +200,7 @@ export function generatePurchaseOrder(
     // nunca fabricar linha fantasma ("Ingrediente (id)", 1 pacote a R$ 0,00)
     // — o item é ignorado e o motivo vai para warnings.
     if (!catalogItem) {
-      addWarning(warnings, `Ingrediente "${ingredientId}" não foi encontrado no catálogo — item ignorado na lista de compras.`);
+      addWarning(warnings, `Ingrediente com identificador "${ingredientId}" não foi encontrado no catálogo — item ignorado na lista de compras.`);
       return;
     }
 
@@ -192,9 +211,16 @@ export function generatePurchaseOrder(
       const packageUnit = catalogItem.unit || req.unit;
       const packagePrice = catalogItem.packagePrice || 0;
 
-      // Converter quantidade necessária para a unidade da embalagem comercial
+      // Converter quantidade necessária para a unidade da embalagem comercial.
+      // Conversão impossível (ex.: receita usa 100 g de ovo, pacote de 12 un):
+      // nunca usar o valor bruto para calcular pacotes — o item é ignorado
+      // com aviso, no mesmo padrão dos outros casos de incompatibilidade.
       const convertedToPackageUnit = convertUnitAmount(req.amount, req.unit, packageUnit);
-      const amountInPkgUnit = convertedToPackageUnit !== null ? convertedToPackageUnit : req.amount;
+      if (convertedToPackageUnit === null) {
+        addWarning(warnings, `Ingrediente "${name}": a receita usa ${req.unit} e o pacote é vendido por ${packageUnit} — unidades incompatíveis, item ignorado na lista de compras.`);
+        return;
+      }
+      const amountInPkgUnit = convertedToPackageUnit;
 
       // Calcular quantidade de pacotes comerciais inteiros necessários (teto / arredondamento para cima).
       // Quantidade 0 não compra nada: packagesToBuy = 0 (antes começava em 1).
