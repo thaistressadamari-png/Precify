@@ -80,16 +80,22 @@ const EQUIPMENT_KEYWORDS = [
 
 const PACKAGING_KEYWORDS = [
   // União das listas do cliente (services/receiptScanner.ts) e do servidor.
+  // "luva" e "bem casado" (rodada 2, F5) — espelho da lista canônica; "emb"
+  // sozinho NÃO entra (casa com qualquer palavra com "emb").
   'embalag', 'embalagem', 'caixa', 'sacola', 'saco', 'fita', 'laco', 'laço',
   'pote', 'copo', 'tampa', 'prato', 'bandeja', 'tabuleiro', 'forma', 'forminha',
   'papel arroz', 'papel', 'acetato', 'filme', 'etiqueta', 'tag', 'adesivo',
   'tubete', 'cake board', 'bobina', 'rolo', 'blister', 'canudo', 'kraft',
-  'cetim', 'fitilho'
+  'cetim', 'fitilho', 'luva', 'bem casado'
 ];
 
 export function guessCategory(name: string): 'ingredient' | 'packaging' | 'equipment' {
   const lower = name.toLowerCase();
   if (EQUIPMENT_KEYWORDS.some((k) => lower.includes(k))) return 'equipment';
+  // "EMB" é a abreviatura de embalagem no cupom (EMB BEM CASADO, EMB BOLO
+  // GELADO) — só como palavra inteira: "emb" solto casaria com "novembro"
+  // ou "dezembro" (rodada 2, F5). Espelho de services/receiptScanner.ts.
+  if (/\bemb\b/.test(lower)) return 'packaging';
   if (PACKAGING_KEYWORDS.some((k) => lower.includes(k))) return 'packaging';
   return 'ingredient';
 }
@@ -318,7 +324,7 @@ export default async function handler(req: Request, res: Response) {
         nfcNumber,
         series,
         totalAmount: totalAmount || items.reduce((s, i) => s + i.totalPrice, 0),
-        paymentMethod: 'Cartão / Dinheiro',
+        paymentMethod: undefined, // M8 (rodada 2): a SEFAZ não informa o meio de pagamento aqui — nunca inventar; sem ele, fica "Não informado" (undefined).
         items
       });
     }
@@ -334,7 +340,7 @@ export default async function handler(req: Request, res: Response) {
         nfcNumber,
         series,
         totalAmount,
-        paymentMethod: 'Cartão / Dinheiro',
+        paymentMethod: undefined, // M8 (rodada 2): a SEFAZ não informa o meio de pagamento aqui — nunca inventar; sem ele, fica "Não informado" (undefined).
         items: [],
         isCaptchaRequired: block.isCaptchaOrBlocked,
         isBlocked: true,
@@ -416,7 +422,7 @@ ${cleanText}`;
       nfcNumber,
       series,
       totalAmount,
-      paymentMethod: 'Cartão / Dinheiro',
+      paymentMethod: undefined, // M8 (rodada 2): a SEFAZ não informa o meio de pagamento aqui — nunca inventar; sem ele, fica "Não informado" (undefined).
       items: [],
       isCaptchaRequired: block.isCaptchaOrBlocked,
       warning: GENERIC_EMPTY_WARNING

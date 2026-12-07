@@ -94,26 +94,52 @@ export const recalculateIngredientFromHistory = (ingredient: Ingredient, history
   };
 };
 
+/**
+ * Chaves conhecidas de AppSettings. Qualquer outra chave vinda de um
+ * documento antigo (ex.: `ingredientOutdatedDays`, removido pelo PR #4)
+ * é descartada aqui — senão o lixo é re-salvo a cada autosave.
+ */
+const KNOWN_SETTING_KEYS = ['laborCostPerHour', 'kwhPrice', 'gasCanisterPrice', 'taxPercentage'] as const;
+
 /** Merge do settings carregado com os padrões (M15): `{}` é truthy e não pode substituir os padrões. */
-export const mergeSettingsWithDefaults = (loaded: Partial<AppSettings> | null | undefined): AppSettings => ({
-  ...defaultSettings,
-  ...(loaded || {}),
-});
+export const mergeSettingsWithDefaults = (loaded: Partial<AppSettings> | null | undefined): AppSettings => {
+  const clean: Partial<AppSettings> = {};
+  if (loaded) {
+    for (const key of KNOWN_SETTING_KEYS) {
+      if (loaded[key] !== undefined) clean[key] = loaded[key];
+    }
+  }
+  return { ...defaultSettings, ...clean };
+};
 
 /**
  * Devolve os NOMES das receitas e recheios que usam o item (H4).
  * Ingredientes são referenciados por `ingredientId`; recheios, por `filling-<id>`;
  * embalagens, por `packagingId`. Equipamentos não são referenciados por receitas.
+ *
+ * A busca é TRANSITIVA (rodada 2): além do uso direto, inclui receitas que
+ * usam recheios que usam o item — e recheios dentro de recheios, recursivamente.
+ * `visited` evita loop infinito com recheio auto-referente ou cíclico (import JSON).
  */
 export const findRecipesUsingItem = (itemId: string, recipes: Recipe[], fillings: Recipe[]): string[] => {
   const names = new Set<string>();
+  const fillingById = new Map(fillings.map((f) => [f.id, f]));
+  const usesItem = (recipe: Recipe, visited: Set<string>): boolean => {
+    for (const section of recipe.ingredientSections || []) {
+      for (const ri of section.ingredients || []) {
+        if (ri.ingredientId === itemId || ri.ingredientId === `filling-${itemId}`) return true;
+        if (typeof ri.ingredientId === 'string' && ri.ingredientId.startsWith('filling-')) {
+          const fillingId = ri.ingredientId.slice('filling-'.length);
+          const filling = fillingById.get(fillingId);
+          if (filling && !visited.has(fillingId) && usesItem(filling, new Set([...visited, fillingId]))) return true;
+        }
+      }
+    }
+    return (recipe.packaging || []).some((p) => p.packagingId === itemId);
+  };
   const scan = (list: Recipe[]) => {
     for (const recipe of list) {
-      const usesIngredient = (recipe.ingredientSections || []).some((section) =>
-        (section.ingredients || []).some((ri) => ri.ingredientId === itemId || ri.ingredientId === `filling-${itemId}`)
-      );
-      const usesPackaging = (recipe.packaging || []).some((p) => p.packagingId === itemId);
-      if (usesIngredient || usesPackaging) names.add(recipe.name);
+      if (usesItem(recipe, new Set([recipe.id]))) names.add(recipe.name);
     }
   };
   scan(recipes);
@@ -182,6 +208,11 @@ const App: React.FC = () => {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [authRetryTick, setAuthRetryTick] = useState(0);
   const lastSavedSnapshotRef = useRef<string | null>(null);
+  // Rodada 2: espelha o globalConfig mais recente para o efeito de auth ler
+  // `trialDays` SEM re-assinar o listener quando ele muda (a re-assinatura
+  // disparava `trackEvent('login')` e um `getDoc` extra a cada mudança).
+  const globalConfigRef = useRef(globalConfig);
+  useEffect(() => { globalConfigRef.current = globalConfig; });
   const latestDataRef = useRef<{ ingredients: Ingredient[]; packaging: Packaging[]; equipment: Equipment[]; recipes: Recipe[]; fillings: Recipe[]; settings: AppSettings; receipts: InvoiceReceipt[]; purchaseOrders: PurchaseOrder[]; priceChangeAlerts: PriceChangeAlert[] } | null>(null);
   const activeUserIdRef = useRef<string | null>(null);
 
@@ -244,7 +275,11 @@ const App: React.FC = () => {
               }
             } else {
                trackEvent('sign_up', { method: user.providerData[0]?.providerId || 'email' });
-                const trialEndDate = new Date(Date.now() + globalConfig.trialDays * 24 * 60 * 60 * 1000);
+                // Rodada 2: trialDays lido via ref (valor mais recente), não via
+                // dependência do efeito — senão o listener é recriado quando a
+                // config chega/muda. A guarda `globalConfigLoaded` (A9/M18)
+                // continua: sem ela, o trial poderia ser criado com o padrão.
+                const trialEndDate = new Date(Date.now() + globalConfigRef.current.trialDays * 24 * 60 * 60 * 1000);
                 const trialTimestamp = Timestamp.fromDate(trialEndDate);
                 const newUserDoc = {
                   name: user.displayName || 'Usuário Google',
@@ -279,7 +314,7 @@ const App: React.FC = () => {
       setAuthLoading(false);
     });
     return () => unsubscribe();
-  }, [globalConfig.trialDays, globalConfigLoaded, authRetryTick]);
+  }, [globalConfigLoaded, authRetryTick]);
 
   useEffect(() => {
     activeUserIdRef.current = userId;
@@ -353,7 +388,10 @@ const App: React.FC = () => {
             if (fetchUserId !== activeUserIdRef.current) return;
             // H9: erro visível — e initialLoadComplete continua false, então o
             // autosave NÃO sobrescreve a nuvem com os padrões vazios.
-            setLoadError('Não foi possível carregar seus dados da nuvem. Verifique sua conexão e toque em "Tentar novamente". Seus dados não foram apagados — o app abriu com os valores padrão apenas para visualização.');
+            // Rodada 2: a edição fica BLOQUEADA enquanto o load não funcionar
+            // (ver o `inert` no <main>) — antes, a usuária editava sobre os
+            // padrões e o retry bem-sucedido apagava tudo sem aviso.
+            setLoadError('Não foi possível carregar seus dados da nuvem. Verifique sua conexão e toque em "Tentar novamente". Seus dados não foram apagados — o app abriu com os valores padrão apenas para visualização e a edição está bloqueada até o carregamento funcionar.');
         } finally {
             if (fetchUserId === activeUserIdRef.current) setDataLoading(false);
         }
@@ -567,6 +605,10 @@ const App: React.FC = () => {
     setPriceChangeAlerts(prev => prev.map(a => ({ ...a, dismissed: true })));
   };
 
+  // H2 (rodada 2): a detecção de duplicatas acontece em
+  // PurchasesManager.handleConfirmReview, ANTES de onSaveReceipt e
+  // onBatchUpdateCatalog — aqui só salvamos (editar um cupom já salvo, com o
+  // mesmo id, atualiza em vez de duplicar).
   const handleSaveReceipt = (receipt: InvoiceReceipt) => {
     setReceipts(prev => {
       const exists = prev.some(r => r.id === receipt.id);
@@ -879,7 +921,9 @@ const App: React.FC = () => {
             {isCurrentUserAdmin && (
               <button
                 onClick={() => setIsAdminMode(true)}
-                className="flex items-center gap-1.5 p-2 rounded-xl text-xs font-semibold text-brand-light-text hover:bg-rose-100 dark:hover:bg-gray-700 transition"
+                disabled={!!loadError}
+                title={loadError ? 'Indisponível até seus dados carregarem' : undefined}
+                className="flex items-center gap-1.5 p-2 rounded-xl text-xs font-semibold text-brand-light-text hover:bg-rose-100 dark:hover:bg-gray-700 transition disabled:opacity-40"
               >
                 <AdjustmentsVerticalIcon className="w-5 h-5" />
                 <span className="hidden md:inline">Admin</span>
@@ -919,7 +963,19 @@ const App: React.FC = () => {
               </button>
             </nav>
           </aside>
-          <main className="lg:col-span-10 min-w-0 max-w-full overflow-x-hidden">{renderPage()}</main>
+          {/* Rodada 2: com loadError, o conteúdo fica somente-leitura (`inert`
+              bloqueia clique E teclado; `pointer-events-none` cobre o mouse e
+              o `opacity` sinaliza o estado). O banner de erro com o botão
+              "Tentar novamente" fica FORA daqui, então o retry continua
+              clicável. A navegação e o "Sair" (no <aside>) seguem liberados. */}
+          <main inert={!!loadError} aria-disabled={!!loadError} className={`lg:col-span-10 min-w-0 max-w-full overflow-x-hidden ${loadError ? 'pointer-events-none select-none opacity-60' : ''}`}>
+            {loadError && (
+              <div role="note" className="mb-4 p-3 rounded-2xl bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-200 text-sm font-semibold">
+                Somente visualização — a edição está bloqueada até seus dados carregarem. Toque em "Tentar novamente" acima.
+              </div>
+            )}
+            {renderPage()}
+          </main>
         </div>
       </div>
     </div>

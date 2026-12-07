@@ -41,6 +41,8 @@ const isFiniteNumber = (value: unknown): value is number =>
  * Retorna null quando o arquivo é válido, ou uma mensagem de erro clara
  * indicando o item (posição e nome, quando houver) e o campo problemático.
  * Um único item malformado rejeita o arquivo inteiro, em vez de salvar e quebrar a página.
+ * Preço e quantidade precisam ser maiores que zero: valores <= 0 passavam
+ * antes e depois eram travados em custo 0 silenciosamente.
  */
 export const validateImportedIngredients = (parsedData: unknown): string | null => {
   if (!Array.isArray(parsedData)) {
@@ -57,7 +59,9 @@ export const validateImportedIngredients = (parsedData: unknown): string | null 
     if (!isNonEmptyString(ing.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
     if (!isNonEmptyString(ing.name)) return `${label}: campo "name" ausente ou inválido.`;
     if (!isFiniteNumber(ing.packagePrice)) return `${label} "${ing.name}": campo "packagePrice" ausente ou inválido.`;
+    if (ing.packagePrice <= 0) return `${label} "${ing.name}": campo "packagePrice" deve ser maior que zero (valor: ${ing.packagePrice}).`;
     if (!isFiniteNumber(ing.packageAmount)) return `${label} "${ing.name}": campo "packageAmount" ausente ou inválido.`;
+    if (ing.packageAmount <= 0) return `${label} "${ing.name}": campo "packageAmount" deve ser maior que zero (valor: ${ing.packageAmount}).`;
     if (!isNonEmptyString(ing.unit)) return `${label} "${ing.name}": campo "unit" ausente ou inválido.`;
     if (!Array.isArray(ing.history)) return `${label} "${ing.name}": campo "history" ausente ou inválido (deve ser uma lista de compras).`;
     for (let j = 0; j < ing.history.length; j++) {
@@ -69,7 +73,9 @@ export const validateImportedIngredients = (parsedData: unknown): string | null 
       if (!isNonEmptyString(p.id)) return `${label} "${ing.name}": compra ${j + 1} sem "id".`;
       if (!isNonEmptyString(p.date)) return `${label} "${ing.name}": compra ${j + 1} sem "date".`;
       if (!isFiniteNumber(p.packagePrice)) return `${label} "${ing.name}": compra ${j + 1} sem "packagePrice" válido.`;
+      if (p.packagePrice <= 0) return `${label} "${ing.name}": compra ${j + 1} com "packagePrice" menor ou igual a zero (valor: ${p.packagePrice}).`;
       if (!isFiniteNumber(p.packageAmount)) return `${label} "${ing.name}": compra ${j + 1} sem "packageAmount" válido.`;
+      if (p.packageAmount <= 0) return `${label} "${ing.name}": compra ${j + 1} com "packageAmount" menor ou igual a zero (valor: ${p.packageAmount}).`;
       if (!isNonEmptyString(p.unit)) return `${label} "${ing.name}": compra ${j + 1} sem "unit".`;
     }
   }

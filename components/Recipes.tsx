@@ -49,6 +49,17 @@ const isFiniteNumber = (value: unknown): value is number =>
  * Retorna null quando o arquivo é válido, ou uma mensagem de erro clara
  * indicando o item (posição e nome, quando houver) e o campo problemático.
  * Um único item malformado rejeita o arquivo inteiro, em vez de salvar e quebrar a página.
+ *
+ * Nota (rodada 2): referências `filling-` DENTRO de recheios NÃO são
+ * rejeitadas aqui — recheio aninhado via import é suportado e tratado com
+ * proteção anti-ciclo nos usos (shoppingCalculator, recipeHasMissingItems,
+ * findAffectedRecipes). A UI não cria recheio dentro de recheio, mas
+ * rejeitar no validador quebraria dados já importados/legados.
+ *
+ * Nota (rodada 2): `yieldUnit` vazio (`''`) é ACEITO — o formulário é texto
+ * livre e o submit não o valida, então o próprio app gerava export que ele
+ * recusava. Na importação o valor é normalizado para `'g'` (ver
+ * handleFileChange); os cálculos já tratam unidade ausente como `'g'`.
  */
 export const validateImportedRecipes = (parsedData: unknown): string | null => {
   if (!Array.isArray(parsedData)) {
@@ -96,7 +107,9 @@ export const validateImportedRecipes = (parsedData: unknown): string | null => {
       if (!isFiniteNumber(p.amount)) return `${label} "${recipe.name}": embalagem ${j + 1} sem "amount" válido.`;
     }
     if (!isFiniteNumber(recipe.yieldAmount)) return `${label} "${recipe.name}": campo "yieldAmount" ausente ou inválido.`;
-    if (!isNonEmptyString(recipe.yieldUnit)) return `${label} "${recipe.name}": campo "yieldUnit" ausente ou inválido.`;
+    // yieldUnit vazio é aceito (texto livre no formulário): normalizado para
+    // 'g' na importação. Só rejeita quando não é texto.
+    if (typeof recipe.yieldUnit !== 'string') return `${label} "${recipe.name}": campo "yieldUnit" ausente ou inválido.`;
     // Campos numéricos de custo: se presentes, devem ser números (ausência não derruba a página, pois o cálculo usa 0 como padrão).
     for (const field of ['laborMinutes', 'energyUsageMinutes', 'gasUsageMinutes', 'evaporationPercentage'] as const) {
       if (recipe[field] !== undefined && !isFiniteNumber(recipe[field])) {
@@ -115,22 +128,61 @@ export const validateImportedRecipes = (parsedData: unknown): string | null => {
  * (ver App.tsx `ingredientsWithFillings`). Sem olhar dentro do recheio, a receita
  * mostraria "ok" mesmo com o custo errado por causa de um item excluído lá dentro.
  *
+ * Guardas `?? []` em todos os acessos (rodada 2): dado legado sem
+ * `ingredientSections`/`ingredients`/`packaging` não pode derrubar a tela.
+ * A checagem dentro do recheio cobre ingredientes E embalagem, e desce mais
+ * de um nível de recheio (recheio dentro de recheio via import), com
+ * proteção anti-ciclo.
+ *
  * @param recipe Receita a verificar.
  * @param ingredients Lista de ingredientes disponíveis (no modo 'recipe', inclui os
  *   recheios como ingredientes sintéticos `filling-<id>`).
  * @param fillings Lista de recheios (opcional). Sem ela, só os itens diretos são verificados.
+ * @param packagingItems Lista de embalagens (opcional). Sem ela, a embalagem
+ *   dentro de recheios não é verificada (só os ingredientes).
  */
 export const recipeHasMissingItems = (
   recipe: Recipe,
   ingredients: Ingredient[],
   fillings?: Recipe[],
+  packagingItems?: Packaging[],
 ): { missing: boolean; missingInFilling: boolean } => {
   let missing = false;
   let missingInFilling = false;
+  const safeIngredients = ingredients ?? [];
+  const safeFillings = fillings ?? [];
 
-  recipe.ingredientSections?.forEach(section =>
-    section.ingredients.forEach(recipeIng => {
-      const found = ingredients.find(ing => ing.id === recipeIng.ingredientId);
+  // Verdadeiro quando algum ingrediente/embalagem DENTRO do recheio (em
+  // qualquer nível de aninhamento) está excluído. `visited` protege contra
+  // referência circular (recheio que contém a si mesmo).
+  const fillingHasMissing = (filling: Recipe, visited: Set<string>): boolean => {
+    if (visited.has(filling.id)) return false;
+    visited.add(filling.id);
+    for (const fSection of filling.ingredientSections ?? []) {
+      for (const fIng of fSection?.ingredients ?? []) {
+        if (!fIng) continue;
+        if (fIng.ingredientId.startsWith('filling-')) {
+          const child = safeFillings.find(f => f.id === fIng.ingredientId.slice('filling-'.length));
+          if (!child) return true;
+          if (fillingHasMissing(child, visited)) return true;
+          continue;
+        }
+        if (!safeIngredients.find(ing => ing.id === fIng.ingredientId)) return true;
+      }
+    }
+    if (packagingItems) {
+      for (const fPkg of filling.packaging ?? []) {
+        if (!fPkg) continue;
+        if (!packagingItems.find(p => p.id === fPkg.packagingId)) return true;
+      }
+    }
+    return false;
+  };
+
+  (recipe.ingredientSections ?? []).forEach(section =>
+    (section?.ingredients ?? []).forEach(recipeIng => {
+      if (!recipeIng) return;
+      const found = safeIngredients.find(ing => ing.id === recipeIng.ingredientId);
       if (!found) {
         missing = true;
         return;
@@ -138,15 +190,12 @@ export const recipeHasMissingItems = (
       // Recheio usado como ingrediente: verificar os ingredientes dentro dele.
       if (recipeIng.ingredientId.startsWith('filling-') && fillings) {
         const fillingId = recipeIng.ingredientId.slice('filling-'.length);
-        const filling = fillings.find(f => f.id === fillingId);
+        const filling = safeFillings.find(f => f.id === fillingId);
         if (!filling) {
           missing = true;
           return;
         }
-        const fillingHasMissing = filling.ingredientSections?.some(fSection =>
-          fSection.ingredients.some(fIng => !ingredients.find(ing => ing.id === fIng.ingredientId))
-        );
-        if (fillingHasMissing) missingInFilling = true;
+        if (fillingHasMissing(filling, new Set())) missingInFilling = true;
       }
     })
   );
@@ -195,7 +244,7 @@ export const Recipes: React.FC<RecipesProps> = ({
             // (M3) Além dos itens diretos, verifica os ingredientes DENTRO dos
             // recheios usados pela receita (requer a prop `fillings`).
             const { missing: hasMissingIngredient, missingInFilling: hasMissingInFilling } =
-                recipeHasMissingItems(recipe, ingredients, fillings);
+                recipeHasMissingItems(recipe, ingredients, fillings, packagingItems);
             const hasMissingPackaging = recipe.packaging?.some(
                 recipePkg => !packagingItems.find(pkg => pkg.id === recipePkg.packagingId)
             ) ?? false;
@@ -274,8 +323,14 @@ export const Recipes: React.FC<RecipesProps> = ({
                 if (validationError) {
                     throw new Error(`Formato de arquivo inválido. ${validationError}`);
                 }
-                
-                setDataToImport(parsedData as Recipe[]);
+
+                // yieldUnit vazio (export do próprio app) vira 'g' para o
+                // arquivo reimportar sempre — ver validateImportedRecipes.
+                const normalized = (parsedData as Recipe[]).map(r => ({
+                    ...r,
+                    yieldUnit: typeof r.yieldUnit === 'string' && r.yieldUnit.trim() !== '' ? r.yieldUnit : 'g',
+                }));
+                setDataToImport(normalized);
             } catch (error) {
                 alert(`Erro ao importar arquivo: ${error instanceof Error ? error.message : String(error)}`);
             } finally {

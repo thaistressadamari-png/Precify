@@ -3,6 +3,7 @@ import type { AppSettings, User } from '../types';
 import { auth } from './firebase';
 import { updateProfile, sendPasswordResetEmail, EmailAuthProvider, reauthenticateWithCredential, verifyBeforeUpdateEmail } from 'firebase/auth';
 import { safeParseFloat } from './utils';
+import { formatPhone, isValidPhone } from './RegistrationPage';
 
 interface SettingsProps {
   settings: AppSettings;
@@ -20,13 +21,21 @@ export const isValidEmail = (email: string): boolean =>
 
 export const normalizeEmail = (email: string): string => email.trim().toLowerCase();
 
-// M14: converte o texto digitado em número válido. Aceita vírgula decimal
-// ("1,20" -> 1.2). Devolve null quando o campo está vazio ou inválido —
-// nunca 0 — para que apagar o campo não zere o valor salvo.
+// M14: converte o texto digitado em número válido. Delega para o
+// `safeParseFloat` de utils.ts (mesmo parsing pt-BR corrigido na rodada 1):
+// aceita milhar ("1.000" -> 1000) e decimal com vírgula ("1.250,00" ->
+// 1250; "1,5" -> 1,5). Devolve null quando o campo está vazio ou inválido —
+// nunca 0 — para que apagar o campo não zere o valor salvo. Valores
+// negativos são devolvidos como estão; quem chama decide rejeitá-los.
 export const parseSettingsNumber = (value: string): number | null => {
-  const normalized = value.trim().replace(',', '.');
-  if (normalized === '') return null;
-  const num = Number(normalized);
+  const trimmed = value.trim();
+  if (trimmed === '') return null;
+  const num = safeParseFloat(trimmed);
+  if (num === 0) {
+    // safeParseFloat devolve 0 tanto para "0" quanto para texto inválido
+    // ("abc" etc.) — só um zero digitado de fato é um zero válido.
+    return /^[-+]?0*([.,]0*)?$/.test(trimmed) ? 0 : null;
+  }
   return Number.isFinite(num) ? num : null;
 };
 
@@ -40,9 +49,11 @@ interface PasswordPromptModalProps {
   onClose: () => void;
   onConfirm: (password: string) => void;
   loading: boolean;
+  /** Mensagem de erro exibida DENTRO do modal (o modal não fecha no erro). */
+  error?: string;
 }
 
-const PasswordPromptModal: React.FC<PasswordPromptModalProps> = ({ isOpen, onClose, onConfirm, loading }) => {
+const PasswordPromptModal: React.FC<PasswordPromptModalProps> = ({ isOpen, onClose, onConfirm, loading, error }) => {
   const [password, setPassword] = useState('');
 
   if (!isOpen) return null;
@@ -68,6 +79,7 @@ const PasswordPromptModal: React.FC<PasswordPromptModalProps> = ({ isOpen, onClo
           autoFocus
           required
         />
+        {error && <p className="text-sm text-red-600 dark:text-red-400 mt-3">{error}</p>}
         <div className="flex justify-center gap-4 mt-6">
           <button type="button" onClick={onClose} disabled={loading} className="bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-bold py-2 px-6 rounded-lg shadow-md transition-transform transform hover:scale-105">
             Cancelar
@@ -90,6 +102,16 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
   const [nameLoading, setNameLoading] = useState(false);
   const [emailLoading, setEmailLoading] = useState(false);
   const [passwordLoading, setPasswordLoading] = useState(false);
+
+  // Mensagens inline da conta (nome, telefone, e-mail, senha) no mesmo
+  // padrão do LoginPage: estado local + banner na tela, sem alert() nativo.
+  const [accountError, setAccountError] = useState('');
+  const [accountInfo, setAccountInfo] = useState('');
+  // Erro da troca de e-mail, exibido DENTRO do modal de senha: o modal
+  // permanece aberto no erro para não obrigar a redigitar o e-mail.
+  const [emailChangeError, setEmailChangeError] = useState('');
+  const [phone, setPhone] = useState(user.phone ?? '');
+  const [phoneLoading, setPhoneLoading] = useState(false);
 
   // M14: os campos numéricos usam rascunho local (string) em vez de salvar a
   // cada tecla. Assim, apagar o campo não salva 0, valores negativos não são
@@ -155,35 +177,62 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
   useEffect(() => {
     setName(user.name);
   }, [user.name]);
-  
-  const handleSettingsInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const { name, value } = e.target;
-    onUpdateSettings({ ...settings, [name]: safeParseFloat(value) });
-  };
+
+  useEffect(() => {
+    setPhone(user.phone ?? '');
+  }, [user.phone]);
 
   const handleSaveName = async () => {
     if (!auth.currentUser || name.trim() === '' || name.trim() === user.name) return;
+    setAccountError('');
+    setAccountInfo('');
     setNameLoading(true);
     try {
-        await updateProfile(auth.currentUser, { displayName: name.trim() });
+        // Primeiro o documento (onUserUpdate/updateDoc) e só depois o perfil
+        // do Auth: se o updateDoc falhar, nada muda em lugar nenhum (antes,
+        // o Auth ficava com o nome novo e o documento com o antigo, e o nome
+        // voltava ao antigo no próximo login). O sucesso só é confirmado
+        // após os dois passos.
         await onUserUpdate({ name: name.trim() });
-        alert('Nome atualizado com sucesso!');
+        await updateProfile(auth.currentUser, { displayName: name.trim() });
+        setAccountInfo('Nome atualizado com sucesso!');
     } catch (error) {
-        alert('Ocorreu um erro ao atualizar o nome.');
+        setAccountError('Ocorreu um erro ao atualizar o nome.');
         console.error("Error updating name:", error);
     } finally {
         setNameLoading(false);
     }
   };
 
+  const handleSavePhone = async () => {
+    setAccountError('');
+    setAccountInfo('');
+    if (!isValidPhone(phone)) {
+      setAccountError('Informe um telefone válido com DDD (ao menos 10 dígitos).');
+      return;
+    }
+    setPhoneLoading(true);
+    try {
+        await onUserUpdate({ phone });
+        setAccountInfo('Telefone atualizado com sucesso!');
+    } catch (error) {
+        setAccountError('Ocorreu um erro ao atualizar o telefone.');
+        console.error("Error updating phone:", error);
+    } finally {
+        setPhoneLoading(false);
+    }
+  };
+
   const handlePasswordReset = async () => {
     if (!user.email || !isEmailPasswordUser) return;
+    setAccountError('');
+    setAccountInfo('');
     setPasswordLoading(true);
     try {
       await sendPasswordResetEmail(auth, user.email);
-      alert('Um e-mail para redefinição de senha foi enviado para seu endereço. Verifique sua caixa de entrada e spam.');
+      setAccountInfo('Um e-mail para redefinição de senha foi enviado para seu endereço. Verifique sua caixa de entrada e spam.');
     } catch (error) {
-      alert('Ocorreu um erro ao enviar o e-mail de redefinição.');
+      setAccountError('Ocorreu um erro ao enviar o e-mail de redefinição.');
       console.error("Error sending password reset email:", error);
     } finally {
         setPasswordLoading(false);
@@ -196,23 +245,27 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
     // L27b: validação por regex (antes era só `includes('@')`) e normalização.
     const normalized = normalizeEmail(newEmail);
     if (normalized && isValidEmail(normalized) && normalized !== user.email) {
+      setAccountError('');
+      setAccountInfo('');
+      setEmailChangeError('');
       setNewEmail(normalized);
       setShowPasswordPrompt(true);
     } else {
-      alert("Por favor, insira um e-mail válido e diferente do atual.");
+      setAccountError("Por favor, insira um e-mail válido e diferente do atual.");
     }
   };
 
   const handleConfirmEmailChange = async (password: string) => {
     if (!auth.currentUser || !password || !newEmail || !isEmailPasswordUser) {
-      alert("Senha ou e-mail inválido.");
+      setEmailChangeError("Senha ou e-mail inválido.");
       return;
     }
     const normalizedEmail = normalizeEmail(newEmail);
     if (!isValidEmail(normalizedEmail)) {
-      alert("Por favor, insira um e-mail válido.");
+      setEmailChangeError("Por favor, insira um e-mail válido.");
       return;
     }
+    setEmailChangeError('');
     setEmailLoading(true);
     try {
       const credential = EmailAuthProvider.credential(auth.currentUser.email!, password);
@@ -220,20 +273,22 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
 
       await verifyBeforeUpdateEmail(auth.currentUser, normalizedEmail);
 
-      alert("E-mail de verificação enviado para " + normalizedEmail + ". Verifique sua caixa de SPAM para acessar o link e confirmar a alteração.");
       setShowPasswordPrompt(false);
       setNewEmail('');
+      setAccountInfo("E-mail de verificação enviado para " + normalizedEmail + ". Verifique sua caixa de SPAM para acessar o link e confirmar a alteração.");
 
     } catch (error: any) {
-      setShowPasswordPrompt(false);
+      // O modal permanece ABERTO no erro: fechar obrigaria a redigitar o
+      // e-mail e reabrir o modal (ex.: senha incorreta). A mensagem de erro
+      // aparece dentro do modal.
       if (error.code === 'auth/invalid-credential' || error.code === 'auth/wrong-password') {
-        alert("Senha incorreta. Por favor, tente novamente.");
+        setEmailChangeError("Senha incorreta. Por favor, tente novamente.");
       } else if (error.code === 'auth/email-already-in-use') {
-        alert("Este e-mail já está em uso por outra conta.");
+        setEmailChangeError("Este e-mail já está em uso por outra conta.");
       } else if (error.code === 'auth/requires-recent-login') {
-        alert("Sua sessão expirou por segurança. Por favor, faça o login novamente para alterar o e-mail.");
+        setEmailChangeError("Sua sessão expirou por segurança. Por favor, faça o login novamente para alterar o e-mail.");
       } else {
-        alert("Ocorreu um erro ao tentar alterar o e-mail.");
+        setEmailChangeError("Ocorreu um erro ao tentar alterar o e-mail.");
         console.error("Email update error:", error);
       }
     } finally {
@@ -248,6 +303,8 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
 
       <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
         <h2 className="font-display text-2xl text-brand-text dark:text-rose-100 mb-4">Gerenciamento da Conta</h2>
+        {accountError && <p className="text-sm text-red-600 dark:text-red-400 mb-4">{accountError}</p>}
+        {accountInfo && <p className="text-sm text-green-600 dark:text-green-400 mb-4">{accountInfo}</p>}
         <div className="space-y-6">
           {/* Name Change */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
@@ -257,6 +314,19 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
             </div>
             <button onClick={handleSaveName} disabled={nameLoading || name === user.name} className={buttonClasses}>
               {nameLoading ? 'Salvando...' : 'Salvar Nome'}
+            </button>
+          </div>
+
+          {/* Phone Change — o cadastro com Google não coleta telefone, então
+              ele pode ser completado aqui depois (salvo no documento do
+              usuário pelo mesmo caminho do nome). */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+            <div className="md:col-span-2">
+              <label htmlFor="userPhone" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Telefone</label>
+              <input type="tel" id="userPhone" value={phone} onChange={(e) => setPhone(formatPhone(e.target.value))} className={inputFieldClasses} placeholder="(11) 99999-8888" />
+            </div>
+            <button onClick={handleSavePhone} disabled={phoneLoading || phone === (user.phone ?? '')} className={buttonClasses}>
+              {phoneLoading ? 'Salvando...' : 'Salvar Telefone'}
             </button>
           </div>
           
@@ -340,9 +410,10 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
     </div>
     <PasswordPromptModal 
         isOpen={showPasswordPrompt}
-        onClose={() => setShowPasswordPrompt(false)}
+        onClose={() => { setShowPasswordPrompt(false); setEmailChangeError(''); }}
         onConfirm={handleConfirmEmailChange}
         loading={emailLoading}
+        error={emailChangeError}
     />
     </>
   );

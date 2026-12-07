@@ -120,7 +120,7 @@ async function startServer() {
           nfcNumber,
           series,
           totalAmount: totalAmount || items.reduce((s, i) => s + i.totalPrice, 0),
-          paymentMethod: 'Cartão / Dinheiro',
+          paymentMethod: undefined, // M8 (rodada 2): a SEFAZ não informa o meio de pagamento aqui — nunca inventar; sem ele, fica "Não informado" (undefined).
           items
         });
       }
@@ -136,7 +136,7 @@ async function startServer() {
           nfcNumber,
           series,
           totalAmount,
-          paymentMethod: 'Cartão / Dinheiro',
+          paymentMethod: undefined, // M8 (rodada 2): a SEFAZ não informa o meio de pagamento aqui — nunca inventar; sem ele, fica "Não informado" (undefined).
           items: [],
           isCaptchaRequired: block.isCaptchaOrBlocked,
           isBlocked: true,
@@ -221,7 +221,7 @@ ${cleanText}`;
         nfcNumber,
         series,
         totalAmount,
-        paymentMethod: 'Cartão / Dinheiro',
+        paymentMethod: undefined, // M8 (rodada 2): a SEFAZ não informa o meio de pagamento aqui — nunca inventar; sem ele, fica "Não informado" (undefined).
         items: [],
         isCaptchaRequired: block.isCaptchaOrBlocked,
         warning: GENERIC_EMPTY_WARNING

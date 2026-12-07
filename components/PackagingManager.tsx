@@ -37,6 +37,8 @@ const isFiniteNumber = (value: unknown): value is number =>
  * Retorna null quando o arquivo é válido, ou uma mensagem de erro clara
  * indicando o item (posição e nome, quando houver) e o campo problemático.
  * Um único item malformado rejeita o arquivo inteiro, em vez de salvar e quebrar a página.
+ * Preço e quantidade precisam ser maiores que zero: valores <= 0 passavam
+ * antes e depois eram travados em custo 0 silenciosamente.
  */
 export const validateImportedPackaging = (parsedData: unknown): string | null => {
   if (!Array.isArray(parsedData)) {
@@ -53,7 +55,9 @@ export const validateImportedPackaging = (parsedData: unknown): string | null =>
     if (!isNonEmptyString(pkg.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
     if (!isNonEmptyString(pkg.name)) return `${label}: campo "name" ausente ou inválido.`;
     if (!isFiniteNumber(pkg.price)) return `${label} "${pkg.name}": campo "price" ausente ou inválido.`;
+    if (pkg.price <= 0) return `${label} "${pkg.name}": campo "price" deve ser maior que zero (valor: ${pkg.price}).`;
     if (!isFiniteNumber(pkg.amount)) return `${label} "${pkg.name}": campo "amount" ausente ou inválido.`;
+    if (pkg.amount <= 0) return `${label} "${pkg.name}": campo "amount" deve ser maior que zero (valor: ${pkg.amount}).`;
     if (!isNonEmptyString(pkg.unit)) return `${label} "${pkg.name}": campo "unit" ausente ou inválido.`;
   }
   return null;

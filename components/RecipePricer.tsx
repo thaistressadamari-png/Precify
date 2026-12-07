@@ -416,9 +416,19 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
             if (section.id !== sectionId) return section;
             return {
                 ...section,
-                ingredients: section.ingredients.map(ing =>
-                    ing.id === ingredientId ? { ...ing, [field]: safeValue } : ing
-                )
+                ingredients: section.ingredients.map(ing => {
+                    if (ing.id !== ingredientId) return ing;
+                    // Trocar o ingrediente sincroniza a unidade com a do
+                    // pacote do novo ingrediente (mesmo padrão do
+                    // addIngredient): sem isso a linha ficava com a unidade
+                    // antiga e o custo zerava. Se o novo ingrediente não
+                    // existe no catálogo, mantém a unidade atual.
+                    if (field === 'ingredientId') {
+                        const newIng = ingredients.find(i => i.id === value);
+                        return { ...ing, ingredientId: value, unit: newIng ? newIng.unit : ing.unit };
+                    }
+                    return { ...ing, [field]: safeValue };
+                })
             };
         })
     }));

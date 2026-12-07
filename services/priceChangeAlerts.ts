@@ -127,13 +127,13 @@ export function buildPriceChangeAlerts(input: BuildAlertsInput): PriceChangeAler
 }
 
 function recipeUsesIngredient(recipe: Recipe, ingredientId: string): boolean {
-  return (recipe.ingredientSections || []).some((section) =>
-    section.ingredients.some((ri) => ri.ingredientId === ingredientId),
+  return (recipe.ingredientSections ?? []).some((section) =>
+    (section?.ingredients ?? []).some((ri) => ri.ingredientId === ingredientId),
   );
 }
 
 function recipeUsesPackaging(recipe: Recipe, packagingId: string): boolean {
-  return (recipe.packaging || []).some((rp) => rp.packagingId === packagingId);
+  return (recipe.packaging ?? []).some((rp) => rp.packagingId === packagingId);
 }
 
 /**
@@ -142,6 +142,10 @@ function recipeUsesPackaging(recipe: Recipe, packagingId: string): boolean {
  *   que usa o item — o custo delas também muda, via custo do recheio).
  * - `fillings`: recheios que usam o item (o custo do recheio muda).
  * Equipamentos não entram no custo das receitas.
+ * O aninhamento é tratado recursivamente (como `findMissingItems` já faz):
+ * receita que usa o recheio Z, e Z contém o recheio X afetado, também é
+ * afetada. `affectedFillings` é calculado para ingrediente E embalagem
+ * (antes, para embalagem retornava `[]` e o impacto dentro de recheio sumia).
  */
 export function findAffectedRecipes(
   itemId: string,
@@ -154,12 +158,27 @@ export function findAffectedRecipes(
   const usesItem = (recipe: Recipe) =>
     itemType === 'ingredient' ? recipeUsesIngredient(recipe, itemId) : recipeUsesPackaging(recipe, itemId);
 
-  const affectedFillings = itemType === 'ingredient' ? fillings.filter((f) => usesItem(f)) : [];
+  // Recheio afetado: usa o item diretamente ou usa (em qualquer nível)
+  // outro recheio afetado. `visited` protege contra referência circular.
+  const fillingIsAffected = (filling: Recipe, visited: Set<string>): boolean => {
+    if (visited.has(filling.id)) return false;
+    visited.add(filling.id);
+    if (usesItem(filling)) return true;
+    return (filling.ingredientSections ?? []).some((section) =>
+      (section?.ingredients ?? []).some((ri) => {
+        if (!ri.ingredientId.startsWith('filling-')) return false;
+        const child = fillings.find((f) => f.id === ri.ingredientId.slice('filling-'.length));
+        return child ? fillingIsAffected(child, visited) : false;
+      }),
+    );
+  };
+
+  const affectedFillings = fillings.filter((f) => fillingIsAffected(f, new Set()));
   const fillingIds = new Set(affectedFillings.map((f) => `filling-${f.id}`));
 
   const affectedRecipes = recipes.filter(
-    (r) => usesItem(r) || (r.ingredientSections || []).some((section) =>
-      section.ingredients.some((ri) => fillingIds.has(ri.ingredientId)),
+    (r) => usesItem(r) || (r.ingredientSections ?? []).some((section) =>
+      (section?.ingredients ?? []).some((ri) => fillingIds.has(ri.ingredientId)),
     ),
   );
 

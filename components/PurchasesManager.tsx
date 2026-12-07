@@ -16,6 +16,10 @@ import { CameraReceiptModal } from './CameraReceiptModal';
 import { ReviewReceiptModal } from './ReviewReceiptModal';
 import { ReceiptDetailsModal } from './ReceiptDetailsModal';
 import { buildPriceChangeAlerts } from '../services/priceChangeAlerts';
+// H2 (rodada 2): detecção de duplicatas — a checagem acontece aqui, em
+// handleConfirmReview, ANTES de onSaveReceipt e onBatchUpdateCatalog, para
+// que um cupom duplicado não salve nem atualize o catálogo/alertas.
+import { findDuplicateReceipt } from '../services/duplicateReceipts';
 import type { PriceChangeAlert } from '../types';
 import {
   parseReceiptImageWithGemini,
@@ -26,6 +30,84 @@ import {
   scanQrFromImage,
   compressImageForOcr
 } from '../services/receiptScanner';
+
+// Normalização de nome de fornecedor SÓ para exibição/agrupamento
+// (rodada 2): trim, minúsculas, remover ponto final, colapsar espaços.
+// Os dados armazenados NÃO são reescritos — a grafia duplicada continua
+// sendo dado a desembaraçar à parte.
+export const normalizeSupplierName = (name: string): string =>
+  name.trim().toLowerCase().replace(/\.+$/, '').replace(/\s+/g, ' ').trim();
+
+export interface GroupedSupplier {
+  name: string;
+  total: number;
+  count: number;
+}
+
+/**
+ * Agrupa cupons por fornecedor normalizado. Exibe a grafia mais frequente
+ * do grupo (empate: a primeira vista). Fornecedores distintos continuam
+ * separados — só grafias do mesmo nome se somam.
+ */
+export const groupSuppliersByNormalizedName = (
+  receipts: Array<{ supplier?: string; totalAmount?: number }>
+): GroupedSupplier[] => {
+  const groups = new Map<string, { spellings: Map<string, number>; total: number; count: number }>();
+  receipts.forEach((r) => {
+    const raw = (r.supplier || 'Outros').trim() || 'Outros';
+    const key = normalizeSupplierName(raw);
+    let g = groups.get(key);
+    if (!g) {
+      g = { spellings: new Map(), total: 0, count: 0 };
+      groups.set(key, g);
+    }
+    g.spellings.set(raw, (g.spellings.get(raw) ?? 0) + 1);
+    g.total += r.totalAmount || 0;
+    g.count += 1;
+  });
+  return Array.from(groups.values())
+    .map((g) => ({
+      name: Array.from(g.spellings.entries()).sort((a, b) => b[1] - a[1])[0][0],
+      total: g.total,
+      count: g.count,
+    }))
+    .sort((a, b) => b.total - a.total);
+};
+
+export interface ChartMonth {
+  key: string;
+  label: string;
+  total: number;
+  itemsCount: number;
+}
+
+/**
+ * Mês pré-selecionado no detalhe do gráfico: o de maior valor — salvo
+ * quando a janela está zerada (periodTotal === 0): aí NENHUM mês é
+ * pré-selecionado e o detalhe mostra "sem compras". Uma escolha explícita
+ * do usuário (selectedKey) sempre prevalece.
+ */
+export const resolveSelectedChartMonth = (
+  months: ChartMonth[],
+  selectedKey: string | null,
+  periodTotal: number
+): ChartMonth | null => {
+  if (selectedKey) return months.find((m) => m.key === selectedKey) ?? null;
+  if (periodTotal <= 0 || months.length === 0) return null;
+  return months.reduce((best, m) => (m.total > best.total ? m : best), months[0]);
+};
+
+/**
+ * Data YYYY-MM-DD no fuso horário LOCAL (não UTC: `toISOString()` erra o
+ * dia perto da meia-noite no Brasil). Mesmo padrão de ReviewReceiptModal /
+ * IngredientForm (`getTodaysDateString`).
+ */
+export const getLocalDateString = (d: Date): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
 
 interface PurchasesManagerProps {
   receipts: InvoiceReceipt[];
@@ -88,13 +170,11 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Format date helper YYYY-MM-DD
-  const formatYMD = (d: Date) => {
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-  };
+  // Format date helper YYYY-MM-DD no fuso horário LOCAL (não UTC:
+  // `toISOString()` erra o dia perto da meia-noite no Brasil — ver
+  // ReviewReceiptModal/IngredientForm, mesmo padrão). Usado também como
+  // data padrão de cupom novo (QR fallback e cupom manual).
+  const formatYMD = (d: Date) => getLocalDateString(d);
 
   // Cupons antigos podem não ter data: sem data, ordenam por último (M13/M28).
   const receiptDateMs = (r: InvoiceReceipt) => {
@@ -266,20 +346,11 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const paidReceiptsCount = receipts.filter((r) => (r.totalAmount || 0) > 0).length;
   const averageTicket = paidReceiptsCount > 0 ? totalAllTime / paidReceiptsCount : 0;
 
-  // Top suppliers
+  // Top suppliers — agrupados por nome NORMALIZADO (rodada 2): as duas
+  // grafias de Cavicchiolli ("...Ltda." / "...Ltda") somam num só grupo.
+  // Só exibição: os dados armazenados não são reescritos.
   const topSuppliers = useMemo(() => {
-    const map: Record<string, { total: number; count: number }> = {};
-    receipts.forEach((r) => {
-      const name = r.supplier || 'Outros';
-      if (!map[name]) map[name] = { total: 0, count: 0 };
-      map[name].total += r.totalAmount || 0;
-      map[name].count += 1;
-    });
-
-    return Object.entries(map)
-      .map(([name, data]) => ({ name, ...data }))
-      .sort((a, b) => b.total - a.total)
-      .slice(0, 4);
+    return groupSuppliersByNormalizedName(receipts).slice(0, 4);
   }, [receipts]);
 
   // Last 6 months trend for the chart
@@ -345,15 +416,20 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     v === 0 ? 'R$ 0' : v >= 1000 ? `R$ ${(v / 1000).toLocaleString('pt-BR')} mil` : formatCurrency(v);
 
   // Mês selecionado no detalhe: padrão = mês de maior valor (como no modelo aprovado).
-  const selectedChartMonth =
-    last6Months.find((m) => m.key === selectedChartMonthKey) ?? maxMonth;
-  const selectedChartIndex = last6Months.findIndex((m) => m.key === selectedChartMonth.key);
+  // Com a janela zerada (periodTotal === 0), NENHUM mês é pré-selecionado:
+  // o detalhe mostra "sem compras" em vez de Jul/26 — R$ 0,00 (rodada 2).
+  const selectedChartMonth = resolveSelectedChartMonth(last6Months, selectedChartMonthKey, periodTotal);
+  const selectedChartIndex = selectedChartMonth
+    ? last6Months.findIndex((m) => m.key === selectedChartMonth.key)
+    : -1;
   const prevChartMonth = selectedChartIndex > 0 ? last6Months[selectedChartIndex - 1] : null;
   const selectedChartShare =
-    periodTotal > 0 ? (selectedChartMonth.total / periodTotal) * 100 : 0;
-  const selectedChartVsAverage = selectedChartMonth.total - monthlyAverage;
+    selectedChartMonth && periodTotal > 0 ? (selectedChartMonth.total / periodTotal) * 100 : 0;
+  const selectedChartVsAverage = selectedChartMonth
+    ? selectedChartMonth.total - monthlyAverage
+    : 0;
   const selectedChartVariation =
-    prevChartMonth && prevChartMonth.total > 0
+    selectedChartMonth && prevChartMonth && prevChartMonth.total > 0
       ? ((selectedChartMonth.total - prevChartMonth.total) / prevChartMonth.total) * 100
       : null;
   // Sem mês anterior com compras não há base percentual: se o mês atual
@@ -361,7 +437,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const selectedChartVariationLabel =
     selectedChartVariation !== null
       ? `${selectedChartVariation >= 0 ? '▲' : '▼'} ${Math.abs(selectedChartVariation).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}%`
-      : prevChartMonth && prevChartMonth.total === 0 && selectedChartMonth.total > 0
+      : prevChartMonth && prevChartMonth.total === 0 && selectedChartMonth !== null && selectedChartMonth.total > 0
         ? 'retomada'
         : '—';
 
@@ -432,7 +508,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       setCurrentParsedReceipt({
         ...parsed,
         supplier: parsed.supplier || 'Supermercado (NFC-e QR Code)',
-        date: parsed.date || new Date().toISOString().substring(0, 10),
+        date: parsed.date || formatYMD(new Date()),
         items: parsed.items || []
       });
       setIsReviewModalOpen(true);
@@ -512,7 +588,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const handleCreateManualReceipt = () => {
     setCurrentParsedReceipt({
       supplier: '',
-      date: new Date().toISOString().substring(0, 10),
+      date: formatYMD(new Date()),
       totalAmount: 0,
       items: [
         {
@@ -543,6 +619,23 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     newEquips?: Equipment[],
     updatedEquips?: Equipment[]
   ) => {
+    // H2 (rodada 2): detecção de duplicatas ANTES de salvar ou atualizar o
+    // catálogo. Editar um cupom já salvo (mesmo id) não é duplicata.
+    const duplicate = findDuplicateReceipt(finalReceipt, receipts.filter((r) => r.id !== finalReceipt.id));
+    if (duplicate) {
+      const sameAccessKey = !!finalReceipt.accessKey && duplicate.accessKey === finalReceipt.accessKey;
+      if (sameAccessKey) {
+        // Chave de acesso idêntica = duplicata certa: bloqueio total.
+        window.alert('Este cupom já foi importado (mesma chave de acesso). O salvamento foi bloqueado para não duplicar a compra.');
+        return;
+      }
+      // Mesmo fornecedor + data + total pode ser duas compras iguais no mesmo
+      // dia — pergunta antes de salvar.
+      const saveAnyway = window.confirm(
+        'Já existe um cupom do mesmo fornecedor, na mesma data e com o mesmo total. Deseja salvar mesmo assim?\n\nToque em "OK" somente se forem duas compras iguais no mesmo dia.'
+      );
+      if (!saveAnyway) return;
+    }
     onSaveReceipt(finalReceipt);
     // Alertas de mudança de preço: comparam o preço cadastrado antes da nota
     // com o preço novo. Preço igual não gera alerta (ver priceChangeAlerts.ts).
@@ -998,7 +1091,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
               {chartStyle === 'barras' &&
                 last6Months.map((m, i) => {
                   const cx = chartX(i);
-                  const isSelected = m.key === selectedChartMonth.key;
+                  const isSelected = selectedChartMonth !== null && m.key === selectedChartMonth.key;
                   const isMax = m.key === maxMonth.key && m.total > 0;
                   if (m.total <= 0) {
                     return (
@@ -1089,7 +1182,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                   {last6Months.map((m, i) => {
                     const cx = chartX(i);
                     const cy = chartY(m.total);
-                    const isSelected = m.key === selectedChartMonth.key;
+                    const isSelected = selectedChartMonth !== null && m.key === selectedChartMonth.key;
                     return (
                       <g
                         key={m.key}
@@ -1155,10 +1248,10 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                 <button
                   key={m.key}
                   type="button"
-                  aria-pressed={selectedChartMonth.key === m.key}
+                  aria-pressed={selectedChartMonth?.key === m.key}
                   onClick={() => setSelectedChartMonthKey(m.key)}
                   className={`px-2.5 py-1 rounded-lg text-[11px] font-bold uppercase transition ${
-                    selectedChartMonth.key === m.key
+                    selectedChartMonth?.key === m.key
                       ? 'bg-brand-primary text-white shadow-sm'
                       : 'bg-rose-50 dark:bg-gray-700 text-brand-light-text dark:text-gray-300 hover:bg-rose-100 dark:hover:bg-gray-600'
                   }`}
@@ -1170,8 +1263,15 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
             </div>
           </div>
 
-          {/* Detalhe do mês selecionado */}
+          {/* Detalhe do mês selecionado — com a janela zerada nenhum mês
+              vem pré-selecionado: mostra "sem compras" (rodada 2). */}
           <div className="mt-3 bg-rose-50/70 dark:bg-gray-700/50 rounded-2xl px-4 py-3">
+            {selectedChartMonth === null ? (
+              <p className="text-sm text-brand-light-text dark:text-gray-400 text-center py-2">
+                Sem compras nos últimos 6 meses. Selecione um mês acima para ver o detalhe.
+              </p>
+            ) : (
+              <>
             <div className="flex items-center justify-between gap-2">
               <p className="font-display font-bold text-brand-text dark:text-rose-100 flex items-center gap-2 flex-wrap">
                 {selectedChartMonth.label.toUpperCase()}
@@ -1224,6 +1324,8 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                 </p>
               </div>
             </div>
+              </>
+            )}
           </div>
 
           <div className="mt-3 text-xs text-brand-light-text dark:text-gray-400">
@@ -1273,7 +1375,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
           </div>
 
           <div className="mt-4 pt-3 border-t border-rose-100 dark:border-gray-700 text-xs text-center text-brand-light-text dark:text-gray-400">
-            Total de {new Set(receipts.map((r) => r.supplier)).size} estabelecimentos cadastrados
+            Total de {new Set(receipts.map((r) => normalizeSupplierName(r.supplier || 'Outros'))).size} estabelecimentos cadastrados
           </div>
         </div>
       </div>
@@ -1510,6 +1612,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
             setCurrentParsedReceipt(null);
           }}
           initialReceipt={currentParsedReceipt}
+          existingReceipts={receipts}
           existingIngredients={ingredients}
           existingPackaging={packaging}
           existingEquipment={equipment}

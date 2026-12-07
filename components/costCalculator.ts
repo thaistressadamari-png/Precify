@@ -59,6 +59,12 @@ export const assessRecipeIngredientCost = (
     if (getBaseUnit(recipeIng.unit) !== getBaseUnit(ingData.unit)) {
         return { cost: 0, incompatible: true, reason: `Unidade incompatível em "${ingData.name}": a receita usa ${recipeIng.unit} e o pacote é ${ingData.unit} — custo desconsiderado.` };
     }
+    // Preço de pacote 0 ou negativo (só via dado importado/legado): tratar
+    // como incompatível com motivo visível, como já é feito para
+    // packageAmount — nunca zerar o custo em silêncio.
+    if (!(ingData.packagePrice > 0)) {
+        return { cost: 0, incompatible: true, reason: `O pacote de "${ingData.name}" tem preço inválido (0 ou negativo) — custo desconsiderado.` };
+    }
     const cost = (clampNonNegative(ingData.packagePrice) / ingDataBaseAmount) * recipeIngBaseAmount;
     return { cost: Number.isFinite(cost) ? cost : 0, incompatible: false };
 };
@@ -90,6 +96,12 @@ export const calculateCosts = (
 ) => {
     // Guardas para dados legados/malformados (L33): nunca quebrar a tela.
     const warnings: string[] = [];
+    /** Mesmo padrão do `addWarning` de shoppingCalculator.ts: o mesmo
+     * ingrediente problemático em duas linhas não empurra a mensagem
+     * idêntica duas vezes. */
+    const pushWarning = (message: string): void => {
+        if (!warnings.includes(message)) warnings.push(message);
+    };
     const incompatibleItems: IncompatibleItem[] = [];
     const sections = recipe?.ingredientSections ?? [];
     const allRecipeIngredients = sections.flatMap(section => section?.ingredients ?? []);
@@ -106,7 +118,7 @@ export const calculateCosts = (
         if (ingData && assessment.reason) {
           incompatibleItems.push({ name: ingData.name, reason: assessment.reason });
         }
-        if (assessment.reason) warnings.push(assessment.reason);
+        if (assessment.reason) pushWarning(assessment.reason);
       }
       return total + assessment.cost;
     }, 0);
@@ -115,11 +127,11 @@ export const calculateCosts = (
         if (!recipePkg) return total;
         const pkgData = safePackagingItems.find(p => p.id === recipePkg.packagingId);
         if(!pkgData) {
-            warnings.push('Uma embalagem da receita não foi encontrada no cadastro e seu custo foi desconsiderado.');
+            pushWarning('Uma embalagem da receita não foi encontrada no cadastro e seu custo foi desconsiderado.');
             return total;
         }
         if (!(pkgData.amount > 0)) {
-            warnings.push(`A embalagem "${pkgData.name}" tem quantidade inválida (0 ou negativa) e seu custo foi desconsiderado.`);
+            pushWarning(`A embalagem "${pkgData.name}" tem quantidade inválida (0 ou negativa) e seu custo foi desconsiderado.`);
             return total;
         }
         return total + getPackagingLineCost(recipePkg, pkgData);
@@ -153,7 +165,7 @@ export const calculateCosts = (
             // embuta esses percentuais sem prejuízo. O preço sugerido passa a
             // cobrir apenas custo + lucro, os valores de imposto/taxas seguem
             // no detalhamento e o aviso abaixo é exibido na tela.
-            warnings.push(
+            pushWarning(
                 `Impostos (${(taxRate * 100).toLocaleString('pt-BR')}%) + custos variáveis (${(variableCostsRate * 100).toLocaleString('pt-BR')}%) somam 100% ou mais: não há preço de venda que cubra esses percentuais. O preço sugerido cobre apenas custo + lucro — revise os percentuais.`
             );
         }

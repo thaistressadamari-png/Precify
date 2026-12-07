@@ -3,6 +3,15 @@ import { decodeQrWithZxingFromCanvas } from './qrZxing';
 import { safeParseFloat } from '../components/utils';
 import type { Ingredient, Packaging, InvoiceReceipt, InvoicePurchaseItem, Unit, PackagingUnit } from '../types';
 
+// Data YYYY-MM-DD no fuso horário LOCAL (não UTC: `toISOString()` erra o
+// dia perto da meia-noite no Brasil). Mesmo padrão de PurchasesManager.
+const getLocalDateString = (d: Date): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
 export interface ParsedReceiptData {
   supplier: string;
   cnpj?: string;
@@ -34,11 +43,16 @@ export interface ParsedReceiptData {
 // avisar para espelhar lá. Palavras avaliadas com `includes` (substring).
 // "forma"/"forminha" ficam em EMBALAGEM por decisão da dona: na confeitaria
 // dela são moldes descartáveis (forma de panetone, forminha de docinho),
-// não equipamento.
+// não equipamento. "luva" e "bem casado" (rodada 2, F5): itens que a dona
+// compra com frequência e caíam como ingrediente — "EMB BEM CASADO" casa
+// por "bem casado" após normalização. "emb" sozinho NÃO entra na lista:
+// casa com qualquer palavra que contenha "emb" (ex.: novembro) — a
+// abreviatura "EMB" é tratada em guessCategory como palavra inteira
+// (/\bemb\b/), que não casa com novembro/dezembro.
 export const PACKAGING_KEYWORDS = [
-  'acetato', 'adesivo', 'bandeja', 'blister', 'bobina', 'caixa', 'cake board',
+  'acetato', 'adesivo', 'bandeja', 'bem casado', 'blister', 'bobina', 'caixa', 'cake board',
   'canudo', 'cetim', 'copo', 'embalag', 'embalagem', 'etiqueta', 'filme',
-  'fita', 'fitilho', 'forma', 'forminha', 'kraft', 'laco', 'laço', 'papel',
+  'fita', 'fitilho', 'forma', 'forminha', 'kraft', 'laco', 'laço', 'luva', 'papel',
   'papel arroz', 'pote', 'prato', 'rolo', 'saco', 'sacola', 'tabuleiro',
   'tag', 'tampa', 'tubete'
 ];
@@ -302,6 +316,10 @@ export const scanQrFromImage = async (imageFileOrBase64: File | string): Promise
 export const guessCategory = (name: string): 'ingredient' | 'packaging' | 'equipment' => {
   const lower = name.toLowerCase();
   if (EQUIPMENT_KEYWORDS.some(kw => lower.includes(kw))) return 'equipment';
+  // "EMB" é a abreviatura de embalagem no cupom (EMB BEM CASADO, EMB BOLO
+  // GELADO) — só como palavra inteira: "emb" solto casaria com "novembro"
+  // ou "dezembro" (rodada 2, F5).
+  if (/\bemb\b/.test(lower)) return 'packaging';
   return PACKAGING_KEYWORDS.some(kw => lower.includes(kw)) ? 'packaging' : 'ingredient';
 };
 
@@ -411,9 +429,18 @@ export const guessPackageSpecs = (
     return { amount: quantity > 0 ? quantity : 1, unit: 'rolo', price: totalPrice > 0 ? totalPrice : unitPrice };
   }
 
-  // Default to 'un'
+  // Default to 'un' — uma unidade de venda custa o preço UNITÁRIO.
+  // Rodada 2 (N1, inverso do C1): antes `amount = quantidade comprada`
+  // com `price = unitPrice` — fita 4x R$ 3,19 virava pacote "4 un a
+  // R$ 3,19" = R$ 0,80/un (e creme 7x R$ 3,79 virava R$ 0,54/un). O par
+  // (amount, price) tem que descrever a MESMA embalagem: sem tamanho no
+  // nome, a embalagem é 1 unidade e o preço é o unitário da nota.
+  // Os demais ramos já estão consistentes e não mudam: com tamanho no
+  // nome (1 kg, 100 un) amount = tamanho e price = unitário; com unidade
+  // explícita no cupom (kg, g, l...) amount = quantidade comprada e
+  // price = total pago por essa quantidade.
   return {
-    amount: quantity > 0 ? quantity : 1,
+    amount: 1,
     unit: 'un',
     price: unitPrice > 0 ? unitPrice : (quantity > 0 ? totalPrice / quantity : totalPrice)
   };
@@ -446,7 +473,7 @@ export const parseNfceQrCode = (qrCodeString: string): Partial<ParsedReceiptData
       // indefinida e quem chama decide o padrão (a revisão usa o dia atual).
       const rawCnpj = result.accessKey.substring(6, 20);
       result.cnpj = rawCnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, "$1.$2.$3/$4-$5");
-      result.series = result.accessKey.substring(22, 25);
+      result.series = result.accessKey.substring(22, 25).replace(/^0+/, '');
       result.nfcNumber = result.accessKey.substring(25, 34).replace(/^0+/, '');
     }
   }
@@ -479,7 +506,7 @@ export const parseNfeXml = (xmlText: string): ParsedReceiptData => {
   
   const dhEmi = xmlDoc.querySelector("ide > dhEmi")?.textContent || 
                 xmlDoc.querySelector("ide > dEmi")?.textContent || "";
-  const date = dhEmi ? dhEmi.substring(0, 10) : new Date().toISOString().substring(0, 10);
+  const date = dhEmi ? dhEmi.substring(0, 10) : getLocalDateString(new Date());
   
   const nfcNumber = xmlDoc.querySelector("ide > nNF")?.textContent || "";
   const series = xmlDoc.querySelector("ide > serie")?.textContent || "";
@@ -665,7 +692,7 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
     if (accessKey.length === 44) {
       const rawCnpj = accessKey.substring(6, 20);
       cnpj = rawCnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
-      series = accessKey.substring(22, 25);
+      series = accessKey.substring(22, 25).replace(/^0+/, '');
       nfcNumber = accessKey.substring(25, 34).replace(/^0+/, '');
     }
   }
@@ -828,18 +855,28 @@ const FIND_MATCH_STOPWORDS = new Set([
   'de', 'do', 'da', 'dos', 'das', 'e', 'com', 'para', 'a', 'o', 'em', 'no', 'na'
 ]);
 
+// Normalização base compartilhada pela tokenização e pela detecção de
+// dimensões: minúsculas, sem acento, só letras/dígitos separados por espaço.
+const cleanProductName = (name: string): string =>
+  name
+    .toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ');
+
 // Tokeniza um nome de produto da mesma forma nos dois lados da comparação:
 // minúsculas, sem acento, números separados das letras ("300g" -> "300",
 // "20x29" -> "20", "29", "10mx22mm" -> "10", "22") e sem unidades /
 // stopwords. "1" sozinho é quantidade, não variante, e é mantido mas não
 // conta como discriminador (ver abaixo).
 const tokenizeProductName = (name: string): string[] => {
-  const cleaned = name
-    .toLowerCase()
-    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, ' ');
+  const cleaned = cleanProductName(name);
+  // Letras curtas (1-3) grudadas num número ("TAB200", "COR25") são
+  // qualificadores de formato/tamanho, não o nome do produto — o número é
+  // que discrimina. Sem isso, "TAB" virava token e derrubava o recall de
+  // "MANT CATUPIRY TAB200" vs "Manteiga Catupiry 200g" (0,75 < 0,8).
+  const withoutGluedQualifiers = cleaned.replace(/\b[a-z]{1,3}(?=\d)/g, ' ');
   // Separa corridas de letras e de dígitos: "300g" -> ["300","g"].
-  const rawTokens = cleaned.match(/[a-z]+|\d+/g) || [];
+  const rawTokens = withoutGluedQualifiers.match(/[a-z]+|\d+/g) || [];
   return rawTokens.filter((tok) => {
     if (/^\d+$/.test(tok)) return true; // números sempre ficam
     if (tok.length === 1) return false; // letra solta ("c", "l") é ruído
@@ -849,23 +886,61 @@ const tokenizeProductName = (name: string): string[] => {
   });
 };
 
-// Um token do cupom casa com o cadastro por igualdade exata, ou — para
-// abreviações do cupom ("cond" -> "condensado", "venturel" -> "venturelli")
-// — por substring, só para tokens com 4+ letras.
-const tokenMatches = (rawTok: string, targetTokens: string[]): boolean => {
-  if (targetTokens.includes(rawTok)) return true;
-  if (rawTok.length < 4) return false;
-  return targetTokens.some(
-    (tt) => tt.length >= 4 && (tt.includes(rawTok) || rawTok.includes(tt))
+// Números que são DIMENSÃO no nome original (10M, 22MM, 10MX22MM, 20X29):
+// o número vem grudado (ou quase) em m/mm/cm/mx/X. São medidas, não
+// variantes — não entram no escore (recall/extra), para a dimensão do
+// cupom não bloquear o vínculo quando o cadastro não a repete (ex.: fita
+// 10MX22MM vs cadastro "Fita Cetim Cor 25"). CONTINUAM valendo na
+// checagem de números conflitantes abaixo (20x29 vs 15x22 rejeita), e
+// números seguidos de outra unidade (350g, 200g, 1kg) NÃO são dimensão.
+const extractDimensionNumbers = (name: string): Set<string> => {
+  const cleaned = cleanProductName(name);
+  const dims = new Set<string>();
+  const re = /(\d+)\s*(?:mx|mm|cm|m|x)(?=\d|\s|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cleaned)) !== null) dims.add(m[1]);
+  return dims;
+};
+
+// Tokens usados no escore: os tokens do nome, menos os números de
+// dimensão (ver acima). Os números de variante (cor 25, 350g) ficam.
+const scoringTokens = (name: string): string[] => {
+  const dims = extractDimensionNumbers(name);
+  return tokenizeProductName(name).filter(
+    (tok) => !(/^\d+$/.test(tok) && dims.has(tok))
   );
 };
 
+// Um token do cupom casa com o cadastro por igualdade exata, ou — para
+// abreviações do cupom ("cond" -> "condensado", "venturel" -> "venturelli")
+// — por substring, só para tokens com 4+ letras. Abreviações CURTAS
+// (2-3 letras: "cr" -> "creme", "far" -> "farinha", "mant" -> "manteiga")
+// casam por PREFIXO, nos dois sentidos (o cadastro também pode trazer a
+// forma abreviada). Números só casam exatos. Prefixo curto + limiar 0,8 +
+// checagem de números continuam barrando os falsos positivos da rodada 1.
+const tokenMatches = (rawTok: string, targetTokens: string[]): boolean => {
+  if (targetTokens.includes(rawTok)) return true;
+  if (/^\d+$/.test(rawTok)) return false; // número só casa exato
+  return targetTokens.some((tt) => {
+    if (/^\d+$/.test(tt)) return false;
+    if (rawTok.length < 4 || tt.length < 4) {
+      return tt.startsWith(rawTok) || rawTok.startsWith(tt);
+    }
+    return tt.includes(rawTok) || rawTok.includes(tt);
+  });
+};
+
 // Automatic Fuzzy Matching to link with existing ingredients or packaging.
-// Regras (H1): limiar 0,8 (era 0,4); números são discriminadores fortes —
-// se o cupom traz um número que o cadastro não tem (cor 24 vs 71, saco
-// 20x29 vs 15x22), não casa de jeito nenhum; palavras que diferem
-// penalizam o escore (palavras a mais no cadastro, como marca/tamanho,
-// penalizam pouco; palavra divergente no cupom penaliza muito via recall).
+// Regras (H1, rodada 2): limiar 0,8 (era 0,4); números são discriminadores
+// fortes — se o CADASTRO traz um número que o cupom não tem (cor 71 vs
+// cupom cor 24, saco 15x22 vs 20x29), não casa de jeito nenhum. Antes a
+// checagem era no sentido contrário (todo número do cupom no cadastro), o
+// que rejeitava dimensões que só o cupom traz (fita 10MX22MM vs cadastro
+// "Fita Cetim Cor 25") e abreviações com número. Números de dimensão não
+// entram no escore (ver scoringTokens); palavras que diferem penalizam o
+// escore (palavras a mais no cadastro, como marca/tamanho, penalizam
+// pouco; palavra divergente no cupom já derruba o recall e, com o limiar
+// 0,8, impede o vínculo errado).
 export const findBestMatch = (
   rawName: string,
   category: 'ingredient' | 'packaging',
@@ -875,9 +950,9 @@ export const findBestMatch = (
   const rawTokens = tokenizeProductName(rawName);
   if (rawTokens.length === 0) return null;
 
-  // Números do cupom (exceto "1", que é só quantidade) têm que existir no
-  // cadastro — variante diferente não pode ser vinculada.
-  const rawNumbers = rawTokens.filter((t) => /^\d+$/.test(t) && t !== '1');
+  // Tokens do escore (sem números de dimensão).
+  const rawScoringTokens = scoringTokens(rawName);
+  if (rawScoringTokens.length === 0) return null;
 
   const targetList = category === 'ingredient'
     ? ingredients.map(i => ({ id: i.id, name: i.name }))
@@ -889,15 +964,21 @@ export const findBestMatch = (
     const targetTokens = tokenizeProductName(item.name);
     if (targetTokens.length === 0) continue;
 
-    if (rawNumbers.some((n) => !targetTokens.includes(n))) continue;
+    // Números do cadastro (exceto "1", que é só quantidade) têm que
+    // existir no cupom — variante diferente não pode ser vinculada.
+    const targetNumbers = targetTokens.filter((t) => /^\d+$/.test(t) && t !== '1');
+    if (targetNumbers.some((n) => !rawTokens.includes(n))) continue;
 
-    const matchedCount = rawTokens.filter((t) => tokenMatches(t, targetTokens)).length;
-    const recall = matchedCount / rawTokens.length;
+    const targetScoringTokens = scoringTokens(item.name);
+    if (targetScoringTokens.length === 0) continue;
+
+    const matchedCount = rawScoringTokens.filter((t) => tokenMatches(t, targetScoringTokens)).length;
+    const recall = matchedCount / rawScoringTokens.length;
     // Palavras a mais no cadastro penalizam (0,25 x fração): marca/tamanho
     // extra ("Moça", "395") custa pouco; palavra divergente no cupom já
     // derruba o recall e, com o limiar 0,8, impede o vínculo errado.
-    const extraCount = targetTokens.filter((t) => !tokenMatches(t, rawTokens)).length;
-    const score = recall - 0.25 * (extraCount / targetTokens.length);
+    const extraCount = targetScoringTokens.filter((t) => !tokenMatches(t, rawScoringTokens)).length;
+    const score = recall - 0.25 * (extraCount / targetScoringTokens.length);
 
     if (score >= 0.8 && (!bestMatch || score > bestMatch.score)) {
       bestMatch = { id: item.id, name: item.name, score };

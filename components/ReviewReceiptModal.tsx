@@ -11,6 +11,7 @@ import { CameraIcon } from './icons/CameraIcon';
 import { ArrowUpTrayIcon } from './icons/ArrowUpTrayIcon';
 import { formatCurrency, safeParseFloat } from './utils';
 import { findBestMatch, guessPackageSpecs, parseReceiptImageWithGemini, parseNfceTextContent, compressImageForOcr } from '../services/receiptScanner';
+import { findDuplicateReceipt } from '../services/duplicateReceipts';
 
 // Data de hoje no fuso horário local (L30) — mesmo padrão de
 // IngredientForm.tsx. `toISOString()` usa UTC e erra o dia perto da
@@ -30,6 +31,11 @@ interface ReviewReceiptModalProps {
   existingIngredients: Ingredient[];
   existingPackaging: Packaging[];
   existingEquipment?: Equipment[];
+  // H2: cupons já salvos, para avisar de possível duplicata antes de
+  // confirmar (o bloqueio final é no handleConfirmReview do
+  // PurchasesManager). Se a prop não vier, o modal funciona como antes,
+  // sem o aviso.
+  existingReceipts?: InvoiceReceipt[];
   onConfirm: (
     receipt: InvoiceReceipt,
     newIngredients: Ingredient[],
@@ -56,6 +62,56 @@ export const resolveCatalogPackagePrice = (item: {
   if (item.totalPrice && item.totalPrice > 0 && qty > 0) return item.totalPrice / qty;
   return item.totalPrice || 0;
 };
+
+// Preço total pago e novo estoque ao importar um EQUIPAMENTO (rodada 2,
+// N1 — inverso do C1 aplicado a equipamento). `Equipment.price` é o valor
+// TOTAL pago, não o unitário: item novo grava o total da compra; item
+// vinculado SOMA a quantidade comprada ao estoque e SOMA o total pago ao
+// valor (antes o unitário sobrescrevia o preço e a quantidade ficava no
+// estoque antigo — 5 un R$ 75,00 virava R$ 15,00 ao importar 2x R$ 15).
+// Exportada para teste unitário.
+export const resolveEquipmentImport = (
+  item: { packagePrice?: number; unitPrice?: number; totalPrice?: number; quantity?: number; packageAmount?: number },
+  existing?: { price?: number; quantity?: number }
+): { price: number; quantity: number } => {
+  const totalPaid =
+    item.packagePrice && item.packagePrice > 0
+      ? item.packagePrice
+      : item.totalPrice && item.totalPrice > 0
+        ? item.totalPrice
+        : (item.unitPrice || 0) * (item.quantity || 1);
+  if (existing) {
+    return {
+      price: (existing.price || 0) + totalPaid,
+      quantity: (existing.quantity || 0) + (item.quantity || 0)
+    };
+  }
+  return {
+    price: totalPaid,
+    quantity: item.packageAmount && item.packageAmount > 0 ? item.packageAmount : (item.quantity || 1)
+  };
+};
+
+// Primeiro item NOVO sem preço no cartão (rodada 2, baixo): itens novos
+// (incl. manuais) não podem ser salvos com preço R$ 0,00. Equipamento é
+// exceção — R$ 0 é brinde (L28). Exportada para teste unitário.
+export const findNewItemWithoutPrice = (
+  items: InvoicePurchaseItem[]
+): InvoicePurchaseItem | undefined =>
+  items
+    .filter((i) => i.category !== 'ignore')
+    .find(
+      (i) => i.linkType === 'new' && i.category !== 'equipment' && !(Number(i.packagePrice) > 0)
+    );
+
+// Quantidade padrão do pacote ao trocar de categoria sem vínculo na nova
+// categoria (F3 parcial, rodada 2): 1 para ingrediente/embalagem; para
+// equipamento, a quantidade comprada (é o estoque que entra). Exportada
+// para teste unitário.
+export const defaultPackageAmountForCategory = (
+  category: 'ingredient' | 'packaging' | 'equipment',
+  item: { quantity?: number }
+): number => (category === 'equipment' ? item.quantity || 1 : 1);
 
 // Helper Combobox component for interactive search & selection when linking existing products
 interface LinkItemComboboxProps {
@@ -275,6 +331,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
   existingIngredients,
   existingPackaging,
   existingEquipment = [],
+  existingReceipts,
   onConfirm
 }) => {
   const [supplier, setSupplier] = useState<string>(initialReceipt.supplier || 'Supermercado / Loja');
@@ -368,7 +425,9 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
     //   o preço é o unitPrice da nota (Vl. Unit.).
     // - Item NOVO: specs.price de guessPackageSpecs, coerente com
     //   specs.amount (preço de um pacote daquele tamanho; quando o nome não
-    //   traz tamanho, amount = quantidade comprada e price = total/quantity).
+    //   traz tamanho, amount = 1 e price = unitPrice — rodada 2, N1).
+    // - EQUIPAMENTO: exceção — Equipment.price é o TOTAL pago, não o
+    //   unitário (ver resolveEquipmentImport); o cartão mostra o total.
     // Se o item já trouxer packagePrice (revisão reaberta), respeita-o.
     const quantity = item.quantity || 1;
     const unitPrice =
@@ -384,9 +443,12 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
       unitPrice,
       item.totalPrice || 0
     );
+    const totalPaid = item.totalPrice > 0 ? item.totalPrice : unitPrice * quantity;
     const packagePrice =
       item.packagePrice > 0
         ? item.packagePrice
+        : category === 'equipment'
+        ? totalPaid
         : isLinkExisting
         ? resolveCatalogPackagePrice({ unitPrice, totalPrice: item.totalPrice || 0, quantity })
         : specs.price;
@@ -414,6 +476,26 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
     const rawItems = initialReceipt.items || [];
     return rawItems.map((item, index) => mapInitialItem(item, index));
   });
+
+  // H2: aviso de possível duplicata (não bloqueia aqui — o bloqueio final
+  // é no handleConfirmReview do PurchasesManager). Usa fornecedor/data/total
+  // atuais do modal, então o aviso some se a usuária corrigir os dados. Sem
+  // a prop existingReceipts, não há aviso e o modal funciona como antes.
+  const duplicateReceipt = React.useMemo(() => {
+    if (!existingReceipts || existingReceipts.length === 0) return null;
+    const total = items
+      .filter((i) => i.category !== 'ignore')
+      .reduce((sum, it) => sum + (it.totalPrice > 0 ? it.totalPrice : it.packagePrice), 0);
+    return findDuplicateReceipt(
+      { accessKey: accessKey || undefined, supplier, date, totalAmount: total },
+      existingReceipts
+    );
+  }, [existingReceipts, accessKey, supplier, date, items]);
+
+  // A duplicata foi por chave de acesso ou por fornecedor+data+total?
+  const duplicateKeyDigits = (duplicateReceipt?.accessKey || '').replace(/\D/g, '');
+  const duplicateIsSameKey =
+    duplicateKeyDigits.length === 44 && duplicateKeyDigits === (accessKey || '').replace(/\D/g, '');
 
   if (!isOpen) return null;
 
@@ -535,6 +617,10 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
               updated.targetUnit = 'un';
               updated.linkType = 'new';
               updated.existingTargetId = undefined;
+              // F3 parcial (rodada 2): sem vínculo na nova categoria, a
+              // quantidade do pacote NÃO pode ficar a antiga (ex.: NATA
+              // 300 g trocada para Embalagem virava "300 un a R$ 16,99").
+              updated.packageAmount = defaultPackageAmountForCategory('packaging', updated);
             }
           } else if (updated.category === 'equipment') {
             const equipMatch = existingEquipment.find(
@@ -548,7 +634,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
               updated.packageAmount = equipMatch.quantity || 1;
             } else {
               updated.targetUnit = 'un';
-              updated.packageAmount = item.quantity || 1;
+              updated.packageAmount = defaultPackageAmountForCategory('equipment', updated);
               updated.linkType = 'new';
               updated.existingTargetId = undefined;
             }
@@ -565,7 +651,37 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
               updated.targetUnit = 'g';
               updated.linkType = 'new';
               updated.existingTargetId = undefined;
+              // F3 parcial (rodada 2): idem — sem vínculo, resetar para o
+              // padrão da nova categoria em vez de manter o antigo.
+              updated.packageAmount = defaultPackageAmountForCategory('ingredient', updated);
             }
+          }
+
+          // O preço do cartão acompanha a categoria: equipamento grava o
+          // TOTAL pago (item 2) — sem este reset, trocar para equipamento
+          // manteria o preço unitário como "total", e trocar DE equipamento
+          // levaria o total como preço de uma embalagem do ingrediente.
+          const receiptTotal =
+            updated.totalPrice > 0
+              ? updated.totalPrice
+              : updated.unitPrice * (updated.quantity || 1);
+          if (updated.category === 'equipment') {
+            updated.packagePrice = receiptTotal;
+          } else if (updated.linkType === 'existing') {
+            updated.packagePrice =
+              updated.unitPrice > 0
+                ? updated.unitPrice
+                : updated.quantity > 0 && updated.totalPrice > 0
+                ? updated.totalPrice / updated.quantity
+                : updated.packagePrice;
+          } else {
+            updated.packagePrice = guessPackageSpecs(
+              updated.rawName || '',
+              updated.unit || 'UN',
+              updated.quantity || 1,
+              updated.unitPrice,
+              updated.totalPrice || 0
+            ).price;
           }
         }
 
@@ -657,6 +773,18 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
     if (unlinkedItem) {
       alert(
         `Escolha o produto existente para vincular em "${unlinkedItem.targetName || unlinkedItem.rawName}" (campo "Vincular Existente") ou mude a ação para "Novo".`
+      );
+      return;
+    }
+
+    // Rodada 2 (baixo): item novo (incl. manual) não pode ser salvo com
+    // preço R$ 0,00 — sem preço não há como precificar o cadastro. A
+    // usuária preenche no cartão ("Preço por embalagem") e confirma de
+    // novo. Equipamento aceita R$ 0 (brinde, L28).
+    const zeroPriceItem = findNewItemWithoutPrice(validItems);
+    if (zeroPriceItem) {
+      alert(
+        `Informe o preço de "${zeroPriceItem.targetName || zeroPriceItem.rawName}" no cartão do item (campo "Preço por embalagem") antes de confirmar — itens novos não podem ser salvos com preço R$ 0,00.`
       );
       return;
     }
@@ -756,12 +884,22 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
           newPackaging.push(createdPkg);
         }
       } else if (item.category === 'equipment') {
+        // Equipment.price é o valor TOTAL pago, não o unitário (rodada 2,
+        // N1 — ver resolveEquipmentImport): item novo grava o total da
+        // compra; item vinculado SOMA a quantidade comprada ao estoque e
+        // SOMA o total pago ao valor.
+        const equipImport = resolveEquipmentImport(
+          item,
+          item.linkType === 'existing' && item.existingTargetId
+            ? currentEquipmentMap.get(item.existingTargetId)
+            : undefined
+        );
         if (item.linkType === 'existing' && item.existingTargetId && currentEquipmentMap.has(item.existingTargetId)) {
           const equip = currentEquipmentMap.get(item.existingTargetId)!;
           const updatedEquip: Equipment = {
             ...equip,
-            price: packagePrice,
-            quantity: packageAmount,
+            price: equipImport.price,
+            quantity: equipImport.quantity,
             supplier: supplier || equip.supplier,
             purchaseDate: date || equip.purchaseDate
           };
@@ -773,8 +911,8 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
           const createdEquip: Equipment = {
             id: newId,
             name: item.targetName || item.rawName,
-            price: packagePrice,
-            quantity: packageAmount,
+            price: equipImport.price,
+            quantity: equipImport.quantity,
             supplier: supplier,
             purchaseDate: date
           };
@@ -916,6 +1054,39 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
               </span>
             </div>
           </div>
+
+          {/* H2: aviso de possível duplicata — ANTES da confirmação. Não
+              bloqueia aqui (o bloqueio final é no handleConfirmReview do
+              PurchasesManager); só pede conferência para não importar o mesmo
+              cupom duas vezes. */}
+          {duplicateReceipt && (
+            <div
+              role="alert"
+              className="p-3 bg-amber-50 dark:bg-amber-950/40 border-2 border-amber-400 dark:border-amber-600 rounded-xl my-2"
+            >
+              <h4 className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                ⚠️ Este cupom pode já estar importado
+              </h4>
+              <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-1 leading-relaxed">
+                Já existe um cupom salvo com{' '}
+                {duplicateIsSameKey
+                  ? 'a mesma chave de acesso'
+                  : 'o mesmo fornecedor, data e total'}
+                . Confira antes de confirmar para não duplicar a compra.
+              </p>
+              <p className="text-[11px] font-semibold text-amber-900 dark:text-amber-100 mt-1">
+                Cupom já salvo: {duplicateReceipt.supplier} ·{' '}
+                {duplicateReceipt.date
+                  ? duplicateReceipt.date.split('-').reverse().join('/')
+                  : 'sem data'}{' '}
+                · {formatCurrency(duplicateReceipt.totalAmount)}
+                {duplicateReceipt.nfcNumber ? ` · NFC-e ${duplicateReceipt.nfcNumber}` : ''}
+                {!duplicateReceipt.nfcNumber && duplicateReceipt.accessKey
+                  ? ` · chave ...${duplicateReceipt.accessKey.slice(-4)}`
+                  : ''}
+              </p>
+            </div>
+          )}
 
           {/* Hidden File Input for Receipt Photo */}
           <input
