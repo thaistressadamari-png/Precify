@@ -22,6 +22,19 @@ export const db = initializeFirestore(app, {
 });
 export const googleProvider = new GoogleAuthProvider();
 
+// R16 (rodada 3): mensagens específicas em pt-BR para erros do login com
+// Google por popup. O fallback por redirecionamento NÃO foi implementado
+// (adiado — exige teste em aparelho).
+export const getGooglePopupErrorMessage = (code: string | undefined): string | null => {
+  if (code === 'auth/popup-blocked') {
+    return 'Seu navegador bloqueou a janela do Google. Permita popups para este site e tente de novo.';
+  }
+  if (code === 'auth/account-exists-with-different-credential') {
+    return 'Este e-mail já tem conta com senha. Entre com e-mail e senha.';
+  }
+  return null;
+};
+
 // H13: getAnalytics() em top-level deixava o app em tela branca quando o
 // navegador bloqueia cookies/IndexedDB (o SDK lança nesse caso). O Analytics
 // é opcional: só inicializa se for suportado e nenhum erro aqui pode

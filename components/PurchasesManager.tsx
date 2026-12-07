@@ -15,11 +15,12 @@ import { formatCurrency } from './utils';
 import { CameraReceiptModal } from './CameraReceiptModal';
 import { ReviewReceiptModal } from './ReviewReceiptModal';
 import { ReceiptDetailsModal } from './ReceiptDetailsModal';
+import { ConfirmModal } from './ConfirmModal';
 import { buildPriceChangeAlerts } from '../services/priceChangeAlerts';
 // H2 (rodada 2): detecção de duplicatas — a checagem acontece aqui, em
 // handleConfirmReview, ANTES de onSaveReceipt e onBatchUpdateCatalog, para
 // que um cupom duplicado não salve nem atualize o catálogo/alertas.
-import { findDuplicateReceipt } from '../services/duplicateReceipts';
+import { findDuplicateReceipt, normalizeSupplierName, cleanAccessKey } from '../services/duplicateReceipts';
 import type { PriceChangeAlert } from '../types';
 import {
   parseReceiptImageWithGemini,
@@ -31,12 +32,12 @@ import {
   compressImageForOcr
 } from '../services/receiptScanner';
 
-// Normalização de nome de fornecedor SÓ para exibição/agrupamento
-// (rodada 2): trim, minúsculas, remover ponto final, colapsar espaços.
-// Os dados armazenados NÃO são reescritos — a grafia duplicada continua
-// sendo dado a desembaraçar à parte.
-export const normalizeSupplierName = (name: string): string =>
-  name.trim().toLowerCase().replace(/\.+$/, '').replace(/\s+/g, ' ').trim();
+// Normalização de nome de fornecedor centralizada em
+// services/duplicateReceipts.ts (R9, rodada 3): a mesma função serve ao
+// agrupamento, à busca e à detecção de duplicatas — antes havia duas cópias
+// com contratos diferentes (aqui sem acento; lá com acento). Os dados
+// armazenados NÃO são reescritos — a grafia duplicada continua sendo dado
+// a desembaraçar à parte.
 
 export interface GroupedSupplier {
   name: string;
@@ -44,21 +45,34 @@ export interface GroupedSupplier {
   count: number;
 }
 
+// Nomes que não identificam um estabelecimento de verdade: fornecedor
+// ausente e os placeholders da revisão ('Supermercado' — unificado pelo
+// pacote C — e o legado 'Supermercado / Loja'). Todos caem no grupo
+// "Outros", que não é um estabelecimento (fora do Top 4 e da contagem).
+const PLACEHOLDER_SUPPLIER_NAMES = new Set(['', 'outros', 'supermercado', 'supermercado / loja']);
+
 /**
- * Agrupa cupons por fornecedor normalizado. Exibe a grafia mais frequente
- * do grupo (empate: a primeira vista). Fornecedores distintos continuam
- * separados — só grafias do mesmo nome se somam.
+ * Agrupa cupons por estabelecimento. A chave do grupo é o CNPJ (só dígitos)
+ * quando o cupom tem CNPJ — apelido e razão social do mesmo CNPJ somam num
+ * só grupo — e o nome normalizado quando não há CNPJ. Fornecedor ausente ou
+ * placeholder cai no grupo "Outros". Exibe a grafia mais frequente do grupo
+ * (empate: a primeira vista). Só exibição: os dados armazenados não são
+ * reescritos.
  */
 export const groupSuppliersByNormalizedName = (
-  receipts: Array<{ supplier?: string; totalAmount?: number }>
+  receipts: Array<{ supplier?: string; cnpj?: string; totalAmount?: number }>
 ): GroupedSupplier[] => {
-  const groups = new Map<string, { spellings: Map<string, number>; total: number; count: number }>();
+  const groups = new Map<string, { name: string; spellings: Map<string, number>; total: number; count: number }>();
   receipts.forEach((r) => {
-    const raw = (r.supplier || 'Outros').trim() || 'Outros';
-    const key = normalizeSupplierName(raw);
+    const raw = (r.supplier || '').trim();
+    const normalized = normalizeSupplierName(raw);
+    const cnpjDigits = (r.cnpj || '').replace(/\D/g, '');
+    // Sem CNPJ e com nome placeholder/ausente: grupo "Outros".
+    const isPlaceholder = !cnpjDigits && PLACEHOLDER_SUPPLIER_NAMES.has(normalized);
+    const key = isPlaceholder ? 'outros' : cnpjDigits ? `cnpj:${cnpjDigits}` : `nome:${normalized}`;
     let g = groups.get(key);
     if (!g) {
-      g = { spellings: new Map(), total: 0, count: 0 };
+      g = { name: isPlaceholder ? 'Outros' : '', spellings: new Map(), total: 0, count: 0 };
       groups.set(key, g);
     }
     g.spellings.set(raw, (g.spellings.get(raw) ?? 0) + 1);
@@ -67,7 +81,10 @@ export const groupSuppliersByNormalizedName = (
   });
   return Array.from(groups.values())
     .map((g) => ({
-      name: Array.from(g.spellings.entries()).sort((a, b) => b[1] - a[1])[0][0],
+      name:
+        g.name ||
+        Array.from(g.spellings.entries()).sort((a, b) => b[1] - a[1])[0][0] ||
+        'Outros',
       total: g.total,
       count: g.count,
     }))
@@ -85,14 +102,20 @@ export interface ChartMonth {
  * Mês pré-selecionado no detalhe do gráfico: o de maior valor — salvo
  * quando a janela está zerada (periodTotal === 0): aí NENHUM mês é
  * pré-selecionado e o detalhe mostra "sem compras". Uma escolha explícita
- * do usuário (selectedKey) sempre prevalece.
+ * do usuário (selectedKey) sempre prevalece — mas se a chave selecionada
+ * saiu da janela de 6 meses (o mês "andou"), volta para o mês de maior
+ * valor em vez de exibir "Sem compras nos últimos 6 meses" (R18).
  */
 export const resolveSelectedChartMonth = (
   months: ChartMonth[],
   selectedKey: string | null,
   periodTotal: number
 ): ChartMonth | null => {
-  if (selectedKey) return months.find((m) => m.key === selectedKey) ?? null;
+  if (selectedKey) {
+    const found = months.find((m) => m.key === selectedKey);
+    if (found) return found;
+    // Chave fora da janela: cair para o mês de maior valor (abaixo).
+  }
   if (periodTotal <= 0 || months.length === 0) return null;
   return months.reduce((best, m) => (m.total > best.total ? m : best), months[0]);
 };
@@ -204,6 +227,20 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const [isReviewModalOpen, setIsReviewModalOpen] = useState(false);
   const [isDetailsModalOpen, setIsDetailsModalOpen] = useState(false);
   const [activeReceiptForDetails, setActiveReceiptForDetails] = useState<InvoiceReceipt | null>(null);
+
+  // R9/R3 (rodada 3): "salvar mesmo assim" da duplicata usa o ConfirmModal
+  // embutido (nada de window.confirm, que a automação não confirma). O
+  // cupom pendente fica guardado aqui até a usuária decidir; cancelar não
+  // perde a revisão (o ReviewReceiptModal continua aberto por baixo).
+  const [pendingDuplicateSave, setPendingDuplicateSave] = useState<{
+    receipt: InvoiceReceipt;
+    newIngs: Ingredient[];
+    updatedIngs: Ingredient[];
+    newPkgs: Packaging[];
+    updatedPkgs: Packaging[];
+    newEquips?: Equipment[];
+    updatedEquips?: Equipment[];
+  } | null>(null);
 
   const [currentParsedReceipt, setCurrentParsedReceipt] = useState<Partial<InvoiceReceipt> | null>(null);
   const [isLoadingOCR, setIsLoadingOCR] = useState(false);
@@ -346,12 +383,24 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const paidReceiptsCount = receipts.filter((r) => (r.totalAmount || 0) > 0).length;
   const averageTicket = paidReceiptsCount > 0 ? totalAllTime / paidReceiptsCount : 0;
 
-  // Top suppliers — agrupados por nome NORMALIZADO (rodada 2): as duas
-  // grafias de Cavicchiolli ("...Ltda." / "...Ltda") somam num só grupo.
+  // Top suppliers — agrupados por CNPJ quando presente, senão por nome
+  // NORMALIZADO (rodada 2/3): as duas grafias de Cavicchiolli
+  // ("...Ltda." / "...Ltda") somam num só grupo, e apelido + razão social
+  // do mesmo CNPJ também. O grupo "Outros" (sem fornecedor / placeholder)
+  // não é um estabelecimento: fora do Top 4 e da contagem (R9).
   // Só exibição: os dados armazenados não são reescritos.
-  const topSuppliers = useMemo(() => {
-    return groupSuppliersByNormalizedName(receipts).slice(0, 4);
-  }, [receipts]);
+  const supplierGroups = useMemo(() => groupSuppliersByNormalizedName(receipts), [receipts]);
+  const topSuppliers = useMemo(
+    () => supplierGroups.filter((g) => g.name !== 'Outros').slice(0, 4),
+    [supplierGroups]
+  );
+  // Contagem de estabelecimentos usa EXATAMENTE o mesmo agrupamento do Top
+  // (mesma normalização, mesmo mapeamento para "Outros") — antes o contador
+  // usava outra normalização (sem trim) e divergia (R9).
+  const supplierCount = useMemo(
+    () => supplierGroups.filter((g) => g.name !== 'Outros').length,
+    [supplierGroups]
+  );
 
   // Last 6 months trend for the chart
   const last6Months = useMemo(() => {
@@ -390,7 +439,16 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const chartStep =
     NICE_CHART_STEPS.find((s) => Math.ceil(maxMonthValue / s) <= 5) ??
     Math.ceil(maxMonthValue / 5 / 1000) * 1000;
-  const chartCeiling = Math.max(chartStep, Math.ceil(maxMonthValue / chartStep) * chartStep);
+  // Pico exato no teto sem folga (R18): quando o maior mês é múltiplo exato
+  // do degrau, o teto coincide com o pico e a barra encosta no topo — subir
+  // um degrau para dar respiro. A comparação usa tolerância (somas de
+  // decimais raramente são exatas em ponto flutuante).
+  const peakIsExactStepMultiple =
+    maxMonth.total > 0 &&
+    Math.abs(maxMonthValue / chartStep - Math.round(maxMonthValue / chartStep)) < 1e-9;
+  const chartCeiling =
+    Math.max(chartStep, Math.ceil(maxMonthValue / chartStep) * chartStep) +
+    (peakIsExactStepMultiple ? chartStep : 0);
   const chartTicks = Array.from({ length: chartCeiling / chartStep + 1 }, (_, i) => i * chartStep);
 
   // Linha da média travada no teto do gráfico (M29): após a correção H8 a
@@ -409,6 +467,15 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const plotH = CHART_H - PLOT_TOP - PLOT_BOTTOM;
   const chartY = (v: number) => PLOT_TOP + plotH * (1 - Math.min(v, chartCeiling) / chartCeiling);
   const chartX = (i: number) => PLOT_LEFT + (plotW / last6Months.length) * i + plotW / last6Months.length / 2;
+
+  // A pílula da média é ancorada à direita; quando o ÚLTIMO mês é o maior,
+  // o rótulo da maior barra fica bem sob a pílula — nesse caso ela é
+  // deslocada para a esquerda (R18).
+  const isLastMonthMax =
+    maxMonth.total > 0 && maxMonth.key === last6Months[last6Months.length - 1].key;
+  const averagePillX = isLastMonthMax
+    ? CHART_W - PLOT_RIGHT - 102 - 110
+    : CHART_W - PLOT_RIGHT - 102;
 
   // Rótulo curto nas barras (ex.: R$ 1.080) — sem casas decimais para não sobrepor.
   const formatShortCurrency = (v: number) => `R$ ${Math.round(v).toLocaleString('pt-BR')}`;
@@ -448,13 +515,24 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   // Cupons antigos podem não ter data ou fornecedor: nada aqui assume
   // esses campos (M28). O filtro por fornecedor foi removido: o estado
   // existia, mas nenhum controle o alterava (L17).
+  // Busca sem acento (R9): o termo e os alvos passam pela mesma
+  // normalizeSupplierName — "varejao" acha "VAREJÃO PARANÁ". A busca por
+  // chave ignora os espaços do termo e da chave; número da NFC-e e série
+  // também entram na busca.
   const filteredReceipts = useMemo(() => {
+    const term = searchTerm.trim();
+    const normalizedTerm = normalizeSupplierName(term);
+    const keyTerm = term.replace(/\s/g, '');
     return receipts
       .filter((r) => {
         const matchesSearch =
-          (r.supplier || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-          (r.accessKey && r.accessKey.includes(searchTerm)) ||
-          (r.items || []).some((i) => (i.targetName || i.rawName || '').toLowerCase().includes(searchTerm.toLowerCase()));
+          normalizeSupplierName(r.supplier || '').includes(normalizedTerm) ||
+          (keyTerm !== '' && (r.accessKey || '').replace(/\s/g, '').includes(keyTerm)) ||
+          (r.nfcNumber || '').includes(term) ||
+          (r.series || '').includes(term) ||
+          (r.items || []).some((i) =>
+            normalizeSupplierName(i.targetName || i.rawName || '').includes(normalizedTerm)
+          );
 
         const matchesMonth = selectedMonth === 'all' || (r.date ? r.date.startsWith(selectedMonth) : false);
 
@@ -488,7 +566,10 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       try {
         const parsed = await fetchNfceFromUrl(targetUrl);
         console.log('🎉 [PURCHASES] Itens extraídos com sucesso da SEFAZ:', parsed);
-        setCurrentParsedReceipt(parsed);
+        // Contrato C ↔ D (rodada 3): o total da SEFAZ (parsed.totalAmount)
+        // segue em initialReceipt.totalAmount para a revisão exibir
+        // "Total na SEFAZ" — o total SALVO continua sendo a soma dos itens.
+        setCurrentParsedReceipt({ ...parsed, totalAmount: parsed.totalAmount });
         setIsReviewModalOpen(true);
         return;
       } catch (err: any) {
@@ -509,7 +590,10 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
         ...parsed,
         supplier: parsed.supplier || 'Supermercado (NFC-e QR Code)',
         date: parsed.date || formatYMD(new Date()),
-        items: parsed.items || []
+        items: parsed.items || [],
+        // Contrato C ↔ D (rodada 3): preservar o total do parser (vNF da
+        // URL, quando presente) em initialReceipt.totalAmount — ver acima.
+        totalAmount: parsed.totalAmount
       });
       setIsReviewModalOpen(true);
     } catch (err) {
@@ -610,7 +694,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     setIsReviewModalOpen(true);
   };
 
-  const handleConfirmReview = (
+  const saveConfirmedReceipt = (
     finalReceipt: InvoiceReceipt,
     newIngs: Ingredient[],
     updatedIngs: Ingredient[],
@@ -619,23 +703,6 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     newEquips?: Equipment[],
     updatedEquips?: Equipment[]
   ) => {
-    // H2 (rodada 2): detecção de duplicatas ANTES de salvar ou atualizar o
-    // catálogo. Editar um cupom já salvo (mesmo id) não é duplicata.
-    const duplicate = findDuplicateReceipt(finalReceipt, receipts.filter((r) => r.id !== finalReceipt.id));
-    if (duplicate) {
-      const sameAccessKey = !!finalReceipt.accessKey && duplicate.accessKey === finalReceipt.accessKey;
-      if (sameAccessKey) {
-        // Chave de acesso idêntica = duplicata certa: bloqueio total.
-        window.alert('Este cupom já foi importado (mesma chave de acesso). O salvamento foi bloqueado para não duplicar a compra.');
-        return;
-      }
-      // Mesmo fornecedor + data + total pode ser duas compras iguais no mesmo
-      // dia — pergunta antes de salvar.
-      const saveAnyway = window.confirm(
-        'Já existe um cupom do mesmo fornecedor, na mesma data e com o mesmo total. Deseja salvar mesmo assim?\n\nToque em "OK" somente se forem duas compras iguais no mesmo dia.'
-      );
-      if (!saveAnyway) return;
-    }
     onSaveReceipt(finalReceipt);
     // Alertas de mudança de preço: comparam o preço cadastrado antes da nota
     // com o preço novo. Preço igual não gera alerta (ver priceChangeAlerts.ts).
@@ -654,6 +721,48 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     onBatchUpdateCatalog(newIngs, updatedIngs, newPkgs, updatedPkgs, newEquips, updatedEquips, priceChangeAlerts);
     setIsReviewModalOpen(false);
     setCurrentParsedReceipt(null);
+  };
+
+  const handleConfirmReview = (
+    finalReceipt: InvoiceReceipt,
+    newIngs: Ingredient[],
+    updatedIngs: Ingredient[],
+    newPkgs: Packaging[],
+    updatedPkgs: Packaging[],
+    newEquips?: Equipment[],
+    updatedEquips?: Equipment[]
+  ) => {
+    // H2 (rodada 2): detecção de duplicatas ANTES de salvar ou atualizar o
+    // catálogo. Editar um cupom já salvo (mesmo id) não é duplicata.
+    const duplicate = findDuplicateReceipt(finalReceipt, receipts.filter((r) => r.id !== finalReceipt.id));
+    if (duplicate) {
+      // Chave de acesso idêntica (comparação LIMPA, só dígitos): a 121557
+      // reimportada com a chave formatada com espaços também bloqueia —
+      // antes a comparação crua deixava passar e caía no "salvar mesmo
+      // assim" (R9). Chave ausente ou diferente nunca é "mesma chave".
+      const candidateKey = cleanAccessKey(finalReceipt.accessKey);
+      const duplicateKey = cleanAccessKey(duplicate.accessKey);
+      const sameAccessKey = candidateKey.length === 44 && candidateKey === duplicateKey;
+      if (sameAccessKey) {
+        // Chave de acesso idêntica = duplicata certa: bloqueio total.
+        window.alert('Este cupom já foi importado (mesma chave de acesso). O salvamento foi bloqueado para não duplicar a compra.');
+        return;
+      }
+      // Mesmo fornecedor/CNPJ + data + total pode ser duas compras iguais no
+      // mesmo dia — pergunta antes de salvar, no ConfirmModal embutido
+      // (R3: nada de window.confirm). A decisão acontece no modal abaixo.
+      setPendingDuplicateSave({
+        receipt: finalReceipt,
+        newIngs,
+        updatedIngs,
+        newPkgs,
+        updatedPkgs,
+        newEquips,
+        updatedEquips,
+      });
+      return;
+    }
+    saveConfirmedReceipt(finalReceipt, newIngs, updatedIngs, newPkgs, updatedPkgs, newEquips, updatedEquips);
   };
 
   return (
@@ -838,14 +947,14 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                   type="date"
                   value={customStartDate}
                   onChange={(e) => setCustomStartDate(e.target.value)}
-                  className="px-2 py-0.5 bg-rose-50 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-md text-brand-text dark:text-gray-200 outline-none text-[11px] focus:ring-1 focus:ring-brand-primary"
+                  className="px-3 py-2 min-h-11 bg-rose-50 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-md text-brand-text dark:text-gray-200 outline-none text-base focus:ring-1 focus:ring-brand-primary"
                 />
                 <span className="text-brand-light-text dark:text-gray-400 font-medium">Até:</span>
                 <input
                   type="date"
                   value={customEndDate}
                   onChange={(e) => setCustomEndDate(e.target.value)}
-                  className="px-2 py-0.5 bg-rose-50 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg text-brand-text dark:text-gray-200 outline-none text-[11px] focus:ring-1 focus:ring-brand-primary"
+                  className="px-3 py-2 min-h-11 bg-rose-50 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg text-brand-text dark:text-gray-200 outline-none text-base focus:ring-1 focus:ring-brand-primary"
                 />
               </div>
             )}
@@ -1069,7 +1178,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                     strokeDasharray="6 4"
                   />
                   <rect
-                    x={CHART_W - PLOT_RIGHT - 102}
+                    x={averagePillX}
                     y={Math.max(0, chartY(chartAverage) - 25)}
                     width={102}
                     height={17}
@@ -1077,7 +1186,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                     className="fill-amber-100 dark:fill-amber-900/60"
                   />
                   <text
-                    x={CHART_W - PLOT_RIGHT - 51}
+                    x={averagePillX + 51}
                     y={Math.max(0, chartY(chartAverage) - 25) + 12}
                     textAnchor="middle"
                     className="fill-amber-800 dark:fill-amber-200 text-[10px] font-bold"
@@ -1340,6 +1449,9 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
               <ShoppingBagIcon className="w-5 h-5 text-brand-primary flex-shrink-0" />
               <span className="truncate">Principais Fornecedores</span>
             </h2>
+            {/* O Top Fornecedores é histórico, ao lado do gráfico de 6 meses
+                (R18): deixar explícito que cobre todo o período. */}
+            <p className="-mt-3 mb-4 text-[11px] text-gray-400">Todo o período (histórico)</p>
 
             {topSuppliers.length === 0 ? (
               <div className="py-8 text-center text-gray-400 text-xs">
@@ -1375,7 +1487,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
           </div>
 
           <div className="mt-4 pt-3 border-t border-rose-100 dark:border-gray-700 text-xs text-center text-brand-light-text dark:text-gray-400">
-            Total de {new Set(receipts.map((r) => normalizeSupplierName(r.supplier || 'Outros'))).size} estabelecimentos cadastrados
+            Total de {supplierCount} estabelecimentos cadastrados
           </div>
         </div>
       </div>
@@ -1424,8 +1536,33 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
           </div>
         </div>
 
-        {/* Empty State */}
+        {/* Empty State: "sem cupons" e "busca sem resultado" são estados
+            diferentes (R9) — com cupons salvos mas filtro sem casa, mostrar
+            "Nenhum cupom bate com essa busca" + botão de limpar o filtro. */}
         {filteredReceipts.length === 0 ? (
+          receipts.length > 0 ? (
+            <div className="py-12 border-2 border-dashed border-rose-200 dark:border-gray-700 rounded-3xl flex flex-col items-center justify-center text-center p-6 bg-rose-50/20 dark:bg-gray-900/20">
+              <div className="p-4 bg-rose-100 dark:bg-gray-700 rounded-full text-brand-primary mb-4">
+                <SearchIcon className="w-10 h-10" />
+              </div>
+              <h3 className="font-display text-xl font-bold text-brand-text dark:text-rose-100">
+                Nenhum cupom bate com essa busca
+              </h3>
+              <p className="text-xs text-brand-light-text dark:text-gray-400 max-w-md mt-1 mb-6">
+                Nenhum cupom corresponde ao termo ou ao mês selecionado. Tente outra busca ou limpe o filtro para ver todos os cupons.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchTerm('');
+                  setSelectedMonth('all');
+                }}
+                className="py-2.5 px-5 bg-brand-primary hover:bg-rose-600 text-white font-bold text-xs sm:text-sm rounded-xl shadow-md transition"
+              >
+                Limpar busca
+              </button>
+            </div>
+          ) : (
           <div className="py-12 border-2 border-dashed border-rose-200 dark:border-gray-700 rounded-3xl flex flex-col items-center justify-center text-center p-6 bg-rose-50/20 dark:bg-gray-900/20">
             <div className="p-4 bg-rose-100 dark:bg-gray-700 rounded-full text-brand-primary mb-4">
               <QrCodeIcon className="w-10 h-10" />
@@ -1455,6 +1592,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
               </button>
             </div>
           </div>
+          )
         ) : (
           <>
             {/* Mobile Cards View (< md) */}
@@ -1484,7 +1622,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                           {receipt.supplier}
                         </h4>
                         <div className="text-xs text-brand-light-text dark:text-gray-400 mt-0.5">
-                          {formattedDate} • {receipt.paymentMethod || 'Cupom Fiscal'}
+                          {formattedDate} • {receipt.paymentMethod || 'Não informado'}
                         </div>
                       </div>
                       <span className="font-bold text-lg text-brand-primary">
@@ -1503,7 +1641,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                           setActiveReceiptForDetails(receipt);
                           setIsDetailsModalOpen(true);
                         }}
-                        className="py-1.5 px-3 bg-brand-primary/10 hover:bg-brand-primary/20 text-brand-primary dark:text-rose-200 text-xs font-bold rounded-xl transition"
+                        className="min-h-11 py-2 px-3 bg-brand-primary/10 hover:bg-brand-primary/20 text-brand-primary dark:text-rose-200 text-xs font-bold rounded-xl transition"
                       >
                         Ver Detalhes →
                       </button>
@@ -1561,7 +1699,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                           </span>
                         </td>
                         <td className="p-3.5 text-gray-600 dark:text-gray-300 text-xs">
-                          {receipt.paymentMethod || 'Cupom Fiscal'}
+                          {receipt.paymentMethod || 'Não informado'}
                         </td>
                         <td className="p-3.5 text-right font-bold text-brand-primary text-sm sm:text-base">
                           {formatCurrency(receipt.totalAmount)}
@@ -1618,6 +1756,27 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
           existingEquipment={equipment}
           onConfirm={handleConfirmReview}
         />
+      )}
+
+      {/* Confirmação "salvar mesmo assim" da duplicata (R3/R9): o
+          ConfirmModal tem z-50 e o ReviewReceiptModal z-[99999] — o wrapper
+          com z superior o mantém acima da revisão, que continua aberta por
+          baixo (cancelar volta para ela sem perder os dados). */}
+      {pendingDuplicateSave && (
+        <div className="relative z-[100000]">
+          <ConfirmModal
+            isOpen
+            title="Cupom possivelmente duplicado"
+            message={'Já existe um cupom do mesmo fornecedor, na mesma data e com o mesmo total. Toque em "Salvar mesmo assim" somente se forem duas compras iguais no mesmo dia.'}
+            confirmText="Salvar mesmo assim"
+            onConfirm={() => {
+              const p = pendingDuplicateSave;
+              setPendingDuplicateSave(null);
+              saveConfirmedReceipt(p.receipt, p.newIngs, p.updatedIngs, p.newPkgs, p.updatedPkgs, p.newEquips, p.updatedEquips);
+            }}
+            onCancel={() => setPendingDuplicateSave(null)}
+          />
+        </div>
       )}
 
       {/* Receipt Details Modal */}

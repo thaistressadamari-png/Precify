@@ -65,6 +65,13 @@ export const validateImportedRecipes = (parsedData: unknown): string | null => {
   if (!Array.isArray(parsedData)) {
     return 'O arquivo deve conter uma lista de receitas.';
   }
+  // (R5) Arquivo vazio rejeitado: importar `[]` apagaria a lista inteira após o modal.
+  if (parsedData.length === 0) {
+    return 'Arquivo vazio: o arquivo não contém nenhuma receita.';
+  }
+  // (R5) IDs duplicados dentro do arquivo são rejeitados.
+  const seenIds = new Set<string>();
+  const VALID_UNITS = ['g', 'kg', 'ml', 'l', 'un'];
   for (let i = 0; i < parsedData.length; i++) {
     const item: unknown = parsedData[i];
     const label = `Item ${i + 1}`;
@@ -74,8 +81,11 @@ export const validateImportedRecipes = (parsedData: unknown): string | null => {
     const recipe = item as Partial<Recipe>;
     const nameLabel = isNonEmptyString(recipe.name) ? `"${recipe.name}"` : `(posição ${i + 1})`;
     if (!isNonEmptyString(recipe.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
+    if (seenIds.has(recipe.id)) return `${label} ${nameLabel}: campo "id" duplicado no arquivo ("${recipe.id}").`;
+    seenIds.add(recipe.id);
     if (!isNonEmptyString(recipe.name)) return `${label}: campo "name" ausente ou inválido.`;
     if (!Array.isArray(recipe.ingredientSections)) return `${label} "${recipe.name}": campo "ingredientSections" ausente ou inválido (deve ser uma lista de seções).`;
+    let totalIngredients = 0;
     for (let s = 0; s < recipe.ingredientSections.length; s++) {
       const section: unknown = recipe.ingredientSections[s];
       if (typeof section !== 'object' || section === null) {
@@ -83,7 +93,9 @@ export const validateImportedRecipes = (parsedData: unknown): string | null => {
       }
       const sec = section as Partial<IngredientSection>;
       if (!isNonEmptyString(sec.id)) return `${label} "${recipe.name}": seção ${s + 1} sem "id".`;
+      if (!isNonEmptyString(sec.name)) return `${label} "${recipe.name}": seção ${s + 1} sem "name".`;
       if (!Array.isArray(sec.ingredients)) return `${label} "${recipe.name}": seção ${s + 1} sem "ingredients" (deve ser uma lista).`;
+      totalIngredients += sec.ingredients.length;
       for (let j = 0; j < sec.ingredients.length; j++) {
         const ri: unknown = sec.ingredients[j];
         if (typeof ri !== 'object' || ri === null) {
@@ -93,8 +105,13 @@ export const validateImportedRecipes = (parsedData: unknown): string | null => {
         if (!isNonEmptyString(r.id)) return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} sem "id".`;
         if (!isNonEmptyString(r.ingredientId)) return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} sem "ingredientId".`;
         if (!isFiniteNumber(r.amount)) return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} sem "amount" válido.`;
+        if (r.amount <= 0) return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} com "amount" menor ou igual a zero (valor: ${r.amount}).`;
+        if (!isNonEmptyString(r.unit)) return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} sem "unit".`;
+        if (!VALID_UNITS.includes(r.unit)) return `${label} "${recipe.name}": ingrediente ${j + 1} da seção ${s + 1} com "unit" inválida ("${r.unit}" — esperado: ${VALID_UNITS.join(', ')}).`;
       }
     }
+    // (R5) O formulário proíbe receita sem ingredientes: o validador também rejeita.
+    if (totalIngredients === 0) return `${label} "${recipe.name}": receita sem ingredientes.`;
     if (!Array.isArray(recipe.packaging)) return `${label} "${recipe.name}": campo "packaging" ausente ou inválido (deve ser uma lista).`;
     for (let j = 0; j < recipe.packaging.length; j++) {
       const rp: unknown = recipe.packaging[j];
@@ -107,13 +124,29 @@ export const validateImportedRecipes = (parsedData: unknown): string | null => {
       if (!isFiniteNumber(p.amount)) return `${label} "${recipe.name}": embalagem ${j + 1} sem "amount" válido.`;
     }
     if (!isFiniteNumber(recipe.yieldAmount)) return `${label} "${recipe.name}": campo "yieldAmount" ausente ou inválido.`;
+    if (recipe.yieldAmount <= 0) return `${label} "${recipe.name}": campo "yieldAmount" deve ser maior que zero (valor: ${recipe.yieldAmount}).`;
     // yieldUnit vazio é aceito (texto livre no formulário): normalizado para
     // 'g' na importação. Só rejeita quando não é texto.
     if (typeof recipe.yieldUnit !== 'string') return `${label} "${recipe.name}": campo "yieldUnit" ausente ou inválido.`;
     // Campos numéricos de custo: se presentes, devem ser números (ausência não derruba a página, pois o cálculo usa 0 como padrão).
-    for (const field of ['laborMinutes', 'energyUsageMinutes', 'gasUsageMinutes', 'evaporationPercentage'] as const) {
+    for (const field of ['laborMinutes', 'energyUsageMinutes', 'gasUsageMinutes'] as const) {
       if (recipe[field] !== undefined && !isFiniteNumber(recipe[field])) {
         return `${label} "${recipe.name}": campo "${field}" inválido.`;
+      }
+    }
+    // (R5) Tempo de mão de obra negativo não faz sentido.
+    if (recipe.laborMinutes !== undefined && recipe.laborMinutes < 0) {
+      return `${label} "${recipe.name}": campo "laborMinutes" não pode ser negativo (valor: ${recipe.laborMinutes}).`;
+    }
+    // (R5) Percentuais, quando presentes, devem estar entre 0 e 100.
+    for (const field of ['profitMargin', 'taxPercentage', 'variableCostsPercentage', 'evaporationPercentage'] as const) {
+      if (recipe[field] !== undefined) {
+        if (!isFiniteNumber(recipe[field])) {
+          return `${label} "${recipe.name}": campo "${field}" inválido.`;
+        }
+        if (recipe[field]! < 0 || recipe[field]! > 100) {
+          return `${label} "${recipe.name}": campo "${field}" fora da faixa (0 a 100 — valor: ${recipe[field]}).`;
+        }
       }
     }
   }
@@ -161,6 +194,9 @@ export const recipeHasMissingItems = (
     for (const fSection of filling.ingredientSections ?? []) {
       for (const fIng of fSection?.ingredients ?? []) {
         if (!fIng) continue;
+        // (R2) Linha sem `ingredientId` (dado legado/corrompido) não pode
+        // derrubar a lista: trata como item ausente em vez de quebrar no `.startsWith`.
+        if (typeof fIng.ingredientId !== 'string') return true;
         if (fIng.ingredientId.startsWith('filling-')) {
           const child = safeFillings.find(f => f.id === fIng.ingredientId.slice('filling-'.length));
           if (!child) return true;
@@ -182,13 +218,18 @@ export const recipeHasMissingItems = (
   (recipe.ingredientSections ?? []).forEach(section =>
     (section?.ingredients ?? []).forEach(recipeIng => {
       if (!recipeIng) return;
-      const found = safeIngredients.find(ing => ing.id === recipeIng.ingredientId);
-      if (!found) {
-        missing = true;
-        return;
-      }
-      // Recheio usado como ingrediente: verificar os ingredientes dentro dele.
-      if (recipeIng.ingredientId.startsWith('filling-') && fillings) {
+      // Linha de recheio: resolver contra a lista de recheios ANTES da
+      // busca no catálogo — o chamador passa os ingredientes crus (sem os
+      // sintéticos `filling-<id>`), então a busca direta marcaria toda
+      // receita com recheio como "faltando" e nunca chegaria a verificar o
+      // conteúdo do recheio (M1/M2: falso positivo + missingInFilling
+      // sempre falso). Linha legada sem `ingredientId` conta como ausente.
+      if (typeof recipeIng.ingredientId === 'string' && recipeIng.ingredientId.startsWith('filling-')) {
+        if (!fillings) {
+          // Sem a lista de recheios, só dá para checar o sintético no catálogo.
+          if (!safeIngredients.find(ing => ing.id === recipeIng.ingredientId)) missing = true;
+          return;
+        }
         const fillingId = recipeIng.ingredientId.slice('filling-'.length);
         const filling = safeFillings.find(f => f.id === fillingId);
         if (!filling) {
@@ -196,6 +237,11 @@ export const recipeHasMissingItems = (
           return;
         }
         if (fillingHasMissing(filling, new Set())) missingInFilling = true;
+        return;
+      }
+      if (typeof recipeIng.ingredientId !== 'string' || !safeIngredients.find(ing => ing.id === recipeIng.ingredientId)) {
+        missing = true;
+        return;
       }
     })
   );
@@ -223,6 +269,9 @@ export const Recipes: React.FC<RecipesProps> = ({
     const [selectedCategory, setSelectedCategory] = useState<string>('all');
     const [recipeToDelete, setRecipeToDelete] = useState<Recipe | null>(null);
     const [dataToImport, setDataToImport] = useState<Recipe[] | null>(null);
+    // (R3) Erros de importação e da ordem de compra em banner embutido
+    // (padrão Settings: estado local, sem alert() nativo), dispensável.
+    const [pageError, setPageError] = useState<string | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     // Modo de seleção para Ordem de Compra
@@ -330,15 +379,16 @@ export const Recipes: React.FC<RecipesProps> = ({
                     ...r,
                     yieldUnit: typeof r.yieldUnit === 'string' && r.yieldUnit.trim() !== '' ? r.yieldUnit : 'g',
                 }));
+                setPageError(null);
                 setDataToImport(normalized);
             } catch (error) {
-                alert(`Erro ao importar arquivo: ${error instanceof Error ? error.message : String(error)}`);
+                setPageError(`Erro ao importar arquivo: ${error instanceof Error ? error.message : String(error)}`);
             } finally {
                 if(event.target) event.target.value = '';
             }
         };
         reader.onerror = () => {
-             alert("Erro ao ler o arquivo.");
+             setPageError("Erro ao ler o arquivo.");
              if(event.target) event.target.value = '';
         }
         reader.readAsText(file);
@@ -381,7 +431,7 @@ export const Recipes: React.FC<RecipesProps> = ({
         .filter((s): s is { recipe: Recipe; batches: number } => s !== null);
 
       if (selections.length === 0) {
-        alert('Selecione pelo menos uma receita para gerar a ordem de compra.');
+        setPageError('Selecione pelo menos uma receita para gerar a ordem de compra.');
         return;
       }
 
@@ -433,6 +483,13 @@ export const Recipes: React.FC<RecipesProps> = ({
               </button>
             </div>
         </div>
+
+        {pageError && (
+          <div role="alert" className="bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-xl p-3 flex items-start justify-between gap-3 text-sm text-red-600 dark:text-red-300">
+            <span>{pageError}</span>
+            <button type="button" onClick={() => setPageError(null)} aria-label="Fechar aviso de erro" className="flex-shrink-0 min-h-11 min-w-11 flex items-center justify-center rounded-lg hover:bg-red-100 dark:hover:bg-red-900/50 font-bold">×</button>
+          </div>
+        )}
 
         {/* Banner de instrução do modo de seleção */}
         {isSelectionMode && (
@@ -524,7 +581,7 @@ export const Recipes: React.FC<RecipesProps> = ({
                                           step="0.5"
                                           value={batchCount}
                                           onChange={(e) => handleBatchChange(recipe.id, parseFloat(e.target.value) || 1)}
-                                          className="w-14 px-1.5 py-0.5 text-xs border border-rose-300 dark:border-gray-500 rounded bg-white dark:bg-gray-700 text-center font-bold"
+                                          className="w-20 min-h-11 px-2 text-base border border-rose-300 dark:border-gray-500 rounded bg-white dark:bg-gray-700 text-center font-bold"
                                         />
                                       </div>
                                     )}
@@ -581,16 +638,16 @@ export const Recipes: React.FC<RecipesProps> = ({
                                     </div>
                                 )}
                             </div>
-                            <div className="bg-rose-100 dark:bg-gray-700 p-2 grid grid-cols-4 gap-1">
-                                <button onClick={() => onViewDetails(recipe)} className="text-sm py-2 px-2 text-center rounded-md text-brand-text dark:text-gray-200 hover:bg-white dark:hover:bg-gray-600 transition-colors col-span-1">Ver</button>
-                                <button onClick={() => onDuplicate(recipe)} title="Duplicar" className="text-emerald-600 dark:text-emerald-400 p-2 rounded-md hover:bg-emerald-100 dark:hover:bg-gray-600 transition-colors flex items-center justify-center gap-1 col-span-1">
+                            <div className="bg-rose-100 dark:bg-gray-700 p-2 grid grid-cols-4 gap-3">
+                                <button onClick={() => onViewDetails(recipe)} className="text-sm min-h-11 py-2 px-2 text-center rounded-md text-brand-text dark:text-gray-200 hover:bg-white dark:hover:bg-gray-600 transition-colors col-span-1">Ver</button>
+                                <button onClick={() => onDuplicate(recipe)} title="Duplicar" className="text-emerald-600 dark:text-emerald-400 p-2 min-h-11 min-w-11 rounded-md hover:bg-emerald-100 dark:hover:bg-gray-600 transition-colors flex items-center justify-center gap-1 col-span-1">
                                     <DocumentDuplicateIcon className="w-4 h-4" />
                                 </button>
-                                <button onClick={() => onEdit(recipe)} className="text-blue-600 dark:text-blue-400 p-2 rounded-md hover:bg-blue-100 dark:hover:bg-gray-600 transition-colors flex items-center justify-center gap-1 col-span-1">
+                                <button onClick={() => onEdit(recipe)} className="text-blue-600 dark:text-blue-400 p-2 min-h-11 min-w-11 rounded-md hover:bg-blue-100 dark:hover:bg-gray-600 transition-colors flex items-center justify-center gap-1 col-span-1">
                                     <PencilIcon className="w-4 h-4" />
                                     <span className="text-sm hidden sm:inline">Editar</span>
                                 </button>
-                                <button onClick={() => setRecipeToDelete(recipe)} className="text-rose-500 dark:text-rose-400 p-2 rounded-md hover:bg-rose-200 dark:hover:bg-gray-600 transition-colors flex items-center justify-center gap-1 col-span-1">
+                                <button onClick={() => setRecipeToDelete(recipe)} className="text-rose-500 dark:text-rose-400 p-2 min-h-11 min-w-11 rounded-md hover:bg-rose-200 dark:hover:bg-gray-600 transition-colors flex items-center justify-center gap-1 col-span-1">
                                     <TrashIcon className="w-4 h-4"/>
                                     <span className="text-sm hidden sm:inline">Excluir</span>
                                 </button>
@@ -629,14 +686,14 @@ export const Recipes: React.FC<RecipesProps> = ({
                   setIsSelectionMode(false);
                   setSelectedRecipesMap({});
                 }}
-                className="text-xs font-semibold px-3 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition"
+                className="text-sm min-h-11 font-semibold px-3 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition"
               >
                 Cancelar
               </button>
               <button
                 type="button"
                 onClick={handleTriggerGenerateOrder}
-                className="text-xs font-bold px-4 py-2 bg-brand-primary hover:bg-rose-700 text-white rounded-xl shadow-md transition whitespace-nowrap"
+                className="text-sm min-h-11 font-bold px-4 py-2 bg-brand-primary hover:bg-rose-700 text-white rounded-xl shadow-md transition whitespace-nowrap"
               >
                 Gerar Lista de Compras
               </button>

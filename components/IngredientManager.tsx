@@ -48,6 +48,14 @@ export const validateImportedIngredients = (parsedData: unknown): string | null 
   if (!Array.isArray(parsedData)) {
     return 'O arquivo deve conter uma lista de ingredientes.';
   }
+  // (R5) Arquivo vazio rejeitado: importar `[]` apagaria a lista inteira após o modal.
+  if (parsedData.length === 0) {
+    return 'Arquivo vazio: o arquivo não contém nenhum ingrediente.';
+  }
+  // (R5) IDs e nomes duplicados dentro do arquivo são rejeitados.
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  const VALID_UNITS = ['g', 'kg', 'ml', 'l', 'un'];
   for (let i = 0; i < parsedData.length; i++) {
     const item: unknown = parsedData[i];
     const label = `Item ${i + 1}`;
@@ -57,12 +65,19 @@ export const validateImportedIngredients = (parsedData: unknown): string | null 
     const ing = item as Partial<Ingredient> & { history?: unknown };
     const nameLabel = isNonEmptyString(ing.name) ? `"${ing.name}"` : `(posição ${i + 1})`;
     if (!isNonEmptyString(ing.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
+    if (seenIds.has(ing.id)) return `${label} ${nameLabel}: campo "id" duplicado no arquivo ("${ing.id}").`;
+    seenIds.add(ing.id);
     if (!isNonEmptyString(ing.name)) return `${label}: campo "name" ausente ou inválido.`;
+    const normalizedName = normalizeSearchText(ing.name);
+    if (seenNames.has(normalizedName)) return `${label} "${ing.name}": nome duplicado no arquivo (já existe um ingrediente com esse nome).`;
+    seenNames.add(normalizedName);
     if (!isFiniteNumber(ing.packagePrice)) return `${label} "${ing.name}": campo "packagePrice" ausente ou inválido.`;
     if (ing.packagePrice <= 0) return `${label} "${ing.name}": campo "packagePrice" deve ser maior que zero (valor: ${ing.packagePrice}).`;
     if (!isFiniteNumber(ing.packageAmount)) return `${label} "${ing.name}": campo "packageAmount" ausente ou inválido.`;
     if (ing.packageAmount <= 0) return `${label} "${ing.name}": campo "packageAmount" deve ser maior que zero (valor: ${ing.packageAmount}).`;
     if (!isNonEmptyString(ing.unit)) return `${label} "${ing.name}": campo "unit" ausente ou inválido.`;
+    if (!VALID_UNITS.includes(ing.unit)) return `${label} "${ing.name}": campo "unit" inválido ("${ing.unit}" — esperado: ${VALID_UNITS.join(', ')}).`;
+    if (ing.supplier !== undefined && typeof ing.supplier !== 'string') return `${label} "${ing.name}": campo "supplier" inválido (deve ser texto).`;
     if (!Array.isArray(ing.history)) return `${label} "${ing.name}": campo "history" ausente ou inválido (deve ser uma lista de compras).`;
     for (let j = 0; j < ing.history.length; j++) {
       const purchase: unknown = ing.history[j];
@@ -71,12 +86,14 @@ export const validateImportedIngredients = (parsedData: unknown): string | null 
       }
       const p = purchase as Partial<Purchase>;
       if (!isNonEmptyString(p.id)) return `${label} "${ing.name}": compra ${j + 1} sem "id".`;
-      if (!isNonEmptyString(p.date)) return `${label} "${ing.name}": compra ${j + 1} sem "date".`;
+      if (!isNonEmptyString(p.date) || Number.isNaN(Date.parse(p.date))) return `${label} "${ing.name}": compra ${j + 1} com "date" inválida ("${p.date}").`;
+      if (p.supplier !== undefined && typeof p.supplier !== 'string') return `${label} "${ing.name}": compra ${j + 1} com "supplier" inválido (deve ser texto).`;
       if (!isFiniteNumber(p.packagePrice)) return `${label} "${ing.name}": compra ${j + 1} sem "packagePrice" válido.`;
       if (p.packagePrice <= 0) return `${label} "${ing.name}": compra ${j + 1} com "packagePrice" menor ou igual a zero (valor: ${p.packagePrice}).`;
       if (!isFiniteNumber(p.packageAmount)) return `${label} "${ing.name}": compra ${j + 1} sem "packageAmount" válido.`;
       if (p.packageAmount <= 0) return `${label} "${ing.name}": compra ${j + 1} com "packageAmount" menor ou igual a zero (valor: ${p.packageAmount}).`;
       if (!isNonEmptyString(p.unit)) return `${label} "${ing.name}": compra ${j + 1} sem "unit".`;
+      if (!VALID_UNITS.includes(p.unit)) return `${label} "${ing.name}": compra ${j + 1} com "unit" inválida ("${p.unit}" — esperado: ${VALID_UNITS.join(', ')}).`;
     }
   }
   return null;
@@ -86,6 +103,9 @@ export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredient
   const [searchTerm, setSearchTerm] = useState('');
   const [ingredientIdToDelete, setIngredientIdToDelete] = useState<string | null>(null);
   const [dataToImport, setDataToImport] = useState<Ingredient[] | null>(null);
+  // (R3) Erro de importação em banner embutido (padrão Settings: estado local,
+  // sem alert() nativo), dispensável.
+  const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   
   useEffect(() => {
@@ -171,15 +191,16 @@ export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredient
                 throw new Error(`Formato de arquivo inválido para ingredientes. ${validationError}`);
             }
             
+            setImportError(null);
             setDataToImport(parsedData as Ingredient[]);
         } catch (error) {
-            alert(`Erro ao importar arquivo: ${error instanceof Error ? error.message : String(error)}`);
+            setImportError(`Erro ao importar arquivo: ${error instanceof Error ? error.message : String(error)}`);
         } finally {
             if(event.target) event.target.value = '';
         }
     };
     reader.onerror = () => {
-         alert("Erro ao ler o arquivo.");
+         setImportError("Erro ao ler o arquivo.");
          if(event.target) event.target.value = '';
     }
     reader.readAsText(file);
@@ -212,6 +233,13 @@ export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredient
               </button>
             </div>
         </div>
+
+        {importError && (
+          <div role="alert" className="bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-xl p-3 flex items-start justify-between gap-3 text-sm text-red-600 dark:text-red-300">
+            <span>{importError}</span>
+            <button type="button" onClick={() => setImportError(null)} aria-label="Fechar aviso de erro" className="flex-shrink-0 min-h-11 min-w-11 flex items-center justify-center rounded-lg hover:bg-red-100 dark:hover:bg-red-900/50 font-bold">×</button>
+          </div>
+        )}
         
         <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
           <div className="flex justify-between items-center mb-4 flex-wrap gap-4">
@@ -247,17 +275,17 @@ export const IngredientManager: React.FC<IngredientManagerProps> = ({ ingredient
                           {ing.supplier && <span className="italic"> - {ing.supplier}</span>}
                         </p>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <button onClick={() => onViewDetails(ing)} aria-label="Ver detalhes" className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300 p-1 rounded-full hover:bg-gray-100 dark:hover:bg-gray-600 transition-colors">
+                      <div className="flex items-center gap-3">
+                        <button onClick={() => onViewDetails(ing)} aria-label="Ver detalhes" className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300 p-1 min-h-11 min-w-11 flex items-center justify-center rounded-full hover:bg-gray-100 dark:hover:bg-gray-600 transition-colors">
                           <InformationCircleIcon className="w-5 h-5" />
                         </button>
-                        <button onClick={() => onDuplicate(ing)} aria-label="Duplicar ingrediente" title="Duplicar" className="text-emerald-500 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300 p-1 rounded-full hover:bg-emerald-100 dark:hover:bg-gray-600 transition-colors">
+                        <button onClick={() => onDuplicate(ing)} aria-label="Duplicar ingrediente" title="Duplicar" className="text-emerald-500 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300 p-1 min-h-11 min-w-11 flex items-center justify-center rounded-full hover:bg-emerald-100 dark:hover:bg-gray-600 transition-colors">
                           <DocumentDuplicateIcon className="w-5 h-5" />
                         </button>
-                        <button onClick={() => onEdit(ing)} aria-label="Editar ingrediente" className="text-blue-500 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 p-1 rounded-full hover:bg-blue-100 dark:hover:bg-gray-600 transition-colors">
+                        <button onClick={() => onEdit(ing)} aria-label="Editar ingrediente" className="text-blue-500 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 p-1 min-h-11 min-w-11 flex items-center justify-center rounded-full hover:bg-blue-100 dark:hover:bg-gray-600 transition-colors">
                           <PencilIcon className="w-5 h-5" />
                         </button>
-                        <button onClick={() => triggerDelete(ing.id)} aria-label="Excluir ingrediente" className="text-rose-400 hover:text-brand-primary dark:text-gray-400 dark:hover:text-rose-400 p-1 rounded-full hover:bg-rose-100 dark:hover:bg-gray-600 transition-colors">
+                        <button onClick={() => triggerDelete(ing.id)} aria-label="Excluir ingrediente" className="text-rose-400 hover:text-brand-primary dark:text-gray-400 dark:hover:text-rose-400 p-1 min-h-11 min-w-11 flex items-center justify-center rounded-full hover:bg-rose-100 dark:hover:bg-gray-600 transition-colors">
                           <TrashIcon className="w-5 h-5" />
                         </button>
                       </div>

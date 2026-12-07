@@ -8,8 +8,8 @@ import { AdjustmentsHorizontalIcon } from './icons/AdjustmentsHorizontalIcon';
 import { ExclamationTriangleIcon } from './icons/ExclamationTriangleIcon';
 import { CheckCircleIcon } from './icons/CheckCircleIcon';
 import { XMarkIcon } from './icons/XMarkIcon';
-import { calculateCosts } from './costCalculator';
-import { findAffectedRecipes } from '../services/priceChangeAlerts';
+import { buildIngredientsWithFillings, calculateCosts } from './costCalculator';
+import { findAffectedRecipes, alertPricePerPackageUnit } from '../services/priceChangeAlerts';
 import { formatCurrency } from './utils';
 
 interface DashboardProps {
@@ -65,7 +65,9 @@ export const findMissingItems = ({
     // L33 no costCalculator) para não derrubar o Dashboard (tela inicial).
     const hasMissingIngredient = filling.ingredientSections?.some((section) =>
       (section.ingredients ?? []).some((recipeIng) => {
-        if (recipeIng.ingredientId.startsWith('filling-')) {
+        // Linha legada/sem vínculo pode não ter ingredientId — guarda
+        // typeof antes do .startsWith (mesmo padrão do R2).
+        if (typeof recipeIng.ingredientId === 'string' && recipeIng.ingredientId.startsWith('filling-')) {
           const nestedId = recipeIng.ingredientId.replace('filling-', '');
           const nested = fillings.find((f) => f.id === nestedId);
           // Recheio referenciado não existe, ou existe mas está quebrado.
@@ -106,27 +108,8 @@ export const findMissingItems = ({
 
 export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fillings, packaging, settings, setPage, onGoToEditRecipe, priceChangeAlerts, onDismissPriceAlert, onDismissAllPriceAlerts }) => {
 
-  // Recheios entram no custo das receitas como ingredientes (custo total do recheio).
-  // L32: um recheio com rendimento líquido 0 NÃO é tratado como excluído —
-  // todos os recheios entram aqui; só falta o recheio que não existe.
-  const buildIngredientsWithFillings = (ings: Ingredient[], pkgs: Packaging[]) => {
-    const fillingsAsIngredients: Ingredient[] = fillings
-      .map(filling => {
-        const costs = calculateCosts(filling, ings, pkgs, settings, 'filling');
-        return {
-            id: `filling-${filling.id}`,
-            name: `${filling.name} (Recheio)`,
-            packagePrice: costs.totalCost,
-            packageAmount: costs.netYieldAmount,
-            unit: filling.yieldUnit as Unit,
-            history: [],
-        };
-    });
-    return [...ings, ...fillingsAsIngredients];
-  };
-
   const ingredientsWithFillings = useMemo(() => {
-    return buildIngredientsWithFillings(ingredients, packaging);
+    return buildIngredientsWithFillings(ingredients, fillings, packaging, settings);
   }, [ingredients, fillings, packaging, settings]);
 
   const recipesWithCalculatedCosts = useMemo(() => {
@@ -167,7 +150,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fill
       const oldPackaging = alert.itemType === 'packaging'
         ? packaging.map(p => p.id === alert.itemId ? { ...p, price: alert.oldPrice, amount: alert.oldPackageAmount, unit: alert.oldUnit as PackagingUnit } : p)
         : packaging;
-      const oldIngredientsWithFillings = buildIngredientsWithFillings(oldIngredients, oldPackaging);
+      const oldIngredientsWithFillings = buildIngredientsWithFillings(oldIngredients, fillings, oldPackaging, settings);
       const impacts = affectedRecipes.map(recipe => ({
         recipe,
         oldCost: calculateCosts(recipe, oldIngredientsWithFillings, oldPackaging, settings, 'recipe').totalCost,
@@ -218,12 +201,26 @@ export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fill
 
   const hasAlerts = alerts.recipesWithMissingItems.length > 0 || alerts.fillingsWithMissingItems.length > 0 || visiblePriceAlerts.length > 0;
 
-  const formatAlertDate = (isoDate: string) => {
-    const [y, m, d] = isoDate.split('-');
-    return y && m && d ? `${d}/${m}/${y}` : isoDate;
+  const formatAlertDate = (isoDate: string | undefined): string => {
+    // Alerta legado pode não ter data — exibir '—' em vez de quebrar.
+    if (!isoDate) return '—';
+    const parsed = new Date(isoDate);
+    // Formato desconhecido: exibir a string original intacta.
+    if (Number.isNaN(parsed.getTime())) return isoDate;
+    // Data ISO é interpretada em UTC (data só com yyyy-mm-dd e datetime
+    // com 'Z'/offset): usar os componentes UTC para o fuso local não
+    // empurrar a data para o dia anterior (ex.: 00:30Z vira 21:30 em -03).
+    const trimmed = isoDate.trim();
+    const useUtc = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) || /([zZ]|[+-]\d{2}:?\d{2})$/.test(trimmed);
+    const d = useUtc ? parsed.getUTCDate() : parsed.getDate();
+    const m = (useUtc ? parsed.getUTCMonth() : parsed.getMonth()) + 1;
+    const y = useUtc ? parsed.getUTCFullYear() : parsed.getFullYear();
+    return `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}`;
   };
 
   const formatChangePercent = (percent: number) => {
+    // Percentual indefinido (ex.: preço antigo 0) vira '—', não '+NaN%'.
+    if (!Number.isFinite(percent)) return '—';
     const formatted = Math.abs(percent).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
     return `${percent > 0 ? '+' : '−'}${formatted}%`;
   };
@@ -233,12 +230,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fill
 
   const packageSizeLabel = (alert: PriceChangeAlert) => {
     const label = (amount: number, unit: string) => `${amount} ${unit}`;
+    // Equipamento não tem "pacote": a quantidade é a contagem de unidades.
+    const prefix = alert.itemType === 'equipment' ? 'qtd.' : 'pacote';
     if (alert.oldPackageAmount === alert.newPackageAmount && alert.oldUnit === alert.newUnit) {
-      return alert.itemType === 'equipment'
-        ? `qtd. ${label(alert.newPackageAmount, alert.newUnit)}`
-        : `pacote ${label(alert.newPackageAmount, alert.newUnit)}`;
+      return `${prefix} ${label(alert.newPackageAmount, alert.newUnit)}`;
     }
-    return `pacote ${label(alert.oldPackageAmount, alert.oldUnit)} → ${label(alert.newPackageAmount, alert.newUnit)}`;
+    return `${prefix} ${label(alert.oldPackageAmount, alert.oldUnit)} → ${label(alert.newPackageAmount, alert.newUnit)}`;
   };
 
   return (
@@ -321,6 +318,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fill
                             <ul className="space-y-3">
                                 {priceAlertsWithImpact.map(({ alert, impacts, affectedFillings }) => {
                                     const increased = alert.changePercent > 0;
+                                    // Tamanho do pacote mudou: exibir também o preço por unidade
+                                    // para o selo de % (calculado por unidade base) não parecer
+                                    // contradizer os preços de pacote (ex.: 1 kg R$ 4,69 → 2 kg
+                                    // R$ 9,00 = R$ 4,69/kg → R$ 4,50/kg). Equipamento já exibe
+                                    // preços unitários; unidade diferente inviabiliza a comparação
+                                    // direta (ex.: kg → g mostraria R$ 0,00/g).
+                                    const packageSizeChanged = alert.itemType !== 'equipment'
+                                        && alert.oldPackageAmount !== alert.newPackageAmount
+                                        && alert.oldUnit === alert.newUnit;
+                                    const oldUnitPrice = packageSizeChanged ? alertPricePerPackageUnit(alert, 'old') : null;
+                                    const newUnitPrice = packageSizeChanged ? alertPricePerPackageUnit(alert, 'new') : null;
                                     return (
                                         <li key={alert.id} className={`flex items-start gap-3 p-3 rounded-lg border ${increased ? 'bg-rose-50 dark:bg-gray-700/50 border-rose-200 dark:border-gray-600' : 'bg-green-50 dark:bg-gray-700/50 border-green-200 dark:border-gray-600'}`}>
                                             <span className={`flex-shrink-0 mt-0.5 w-7 h-7 rounded-full flex items-center justify-center text-sm font-bold ${increased ? 'bg-rose-500 text-white' : 'bg-green-600 text-white'}`}>
@@ -339,6 +347,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ ingredients, recipes, fill
                                                     <span className={`ml-1 px-1.5 py-0.5 rounded text-xs font-bold ${increased ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-200' : 'bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-200'}`}>
                                                         {formatChangePercent(alert.changePercent)}
                                                     </span>
+                                                    {oldUnitPrice !== null && newUnitPrice !== null && (
+                                                        <span className="ml-1 text-xs text-brand-light-text dark:text-gray-400">
+                                                            ({formatCurrency(oldUnitPrice)}/{alert.oldUnit} → {formatCurrency(newUnitPrice)}/{alert.newUnit})
+                                                        </span>
+                                                    )}
                                                 </p>
                                                 <p className="text-xs text-brand-light-text dark:text-gray-400 mt-0.5">
                                                     {packageSizeLabel(alert)} · Nota de {alert.supplier} · {formatAlertDate(alert.date)}{alert.nfcNumber ? ` · NFC-e ${alert.nfcNumber}` : ''}

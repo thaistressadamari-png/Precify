@@ -31,6 +31,12 @@ const createNewSection = (name = "Ingredientes"): IngredientSection => ({
   ingredients: []
 });
 
+/** Mesmo padrão de `generateUniqueId` de App.tsx (id + aleatório, sem
+ * colidir em rajada). Definido aqui porque importar de App.tsx seria
+ * import circular (App importa este editor). */
+const generateUniqueId = (prefix: string): string =>
+  `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
 const createEmptyRecipe = (): Omit<Recipe, 'id'>=> ({
   name: '',
   ingredientSections: [createNewSection()],
@@ -205,6 +211,7 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
   // Individual adjustment state
   const [individualAdjustment, setIndividualAdjustment] = useState<{sectionId: string, ingId: string, percent: string} | null>(null);
   const [showPackagingWarning, setShowPackagingWarning] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   
   const [initialRecipe, setInitialRecipe] = useState<Omit<Recipe, 'id'> | null>(null);
   const [lastRecipe, setLastRecipe] = useState<Omit<Recipe, 'id'> | null>(null);
@@ -235,10 +242,13 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
 
 
     if (type === 'recipe') {
-      if (initialData.variableCostsPercentage === undefined) {
+      // O padrão 30%/10% vale SÓ para receitas novas: em receita existente
+      // sem margem, preservar ausente (= 0% no cálculo) em vez de mudar o
+      // preço só de abrir e salvar.
+      if (!recipeToEdit && initialData.variableCostsPercentage === undefined) {
           initialData.variableCostsPercentage = 10;
       }
-      if (initialData.profitMargin === undefined) {
+      if (!recipeToEdit && initialData.profitMargin === undefined) {
           initialData.profitMargin = 30;
       }
       if (initialData.taxPercentage === undefined) {
@@ -327,7 +337,7 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
   
   const triggerRemoveSection = (section: IngredientSection) => {
     if (recipe.ingredientSections.length <= 1) {
-      alert("A receita deve ter pelo menos uma seção de ingredientes.");
+      setFormError("A receita deve ter pelo menos uma seção de ingredientes.");
       return;
     }
     setItemToDelete({ type: 'section', id: section.id, name: section.name });
@@ -528,28 +538,29 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     if (!recipe.name) {
-        alert("Por favor, preencha o nome.");
+        setFormError("Por favor, preencha o nome.");
         return;
     }
     // L11: receita/recheio sem nenhum ingrediente não pode ser salva.
     const totalIngredients = recipe.ingredientSections.reduce((count, section) => count + (section.ingredients?.length || 0), 0);
     if (totalIngredients === 0) {
-        alert("Adicione ao menos um ingrediente antes de salvar.");
+        setFormError("Adicione ao menos um ingrediente antes de salvar.");
         return;
     }
     if (type === 'recipe' && recipe.yieldAmount <= 0) {
-        alert("O rendimento da receita deve ser maior que zero.");
+        setFormError("O rendimento da receita deve ser maior que zero.");
         return;
     }
     if (type === 'filling' && calculatedGrossYield <= 0) {
-        alert("Um recheio precisa de ingredientes para ter um rendimento. Adicione ingredientes à lista.");
+        setFormError("Um recheio precisa de ingredientes para ter um rendimento. Adicione ingredientes à lista.");
         return;
     }
 
     // Create a mutable copy to work with. Using 'any' to allow property deletion.
     const recipeToSave: any = {
-      ...(recipeToEdit ? { id: recipeToEdit.id } : { id: new Date().toISOString() }),
+      ...(recipeToEdit ? { id: recipeToEdit.id } : { id: generateUniqueId(type === 'filling' ? 'filling' : 'recipe') }),
       ...recipe,
     };
 
@@ -597,6 +608,11 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
     <>
     <div className="space-y-8 animate-fade-in">
         <form onSubmit={handleSubmit}>
+            {formError && (
+                <div role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700 dark:border-red-800/50 dark:bg-red-950/40 dark:text-red-300">
+                    {formError}
+                </div>
+            )}
             <div className="flex justify-between items-center mb-8 flex-wrap gap-4">
                 <h1 className="font-display text-4xl text-brand-text dark:text-rose-100">{title}</h1>
                 <div className="flex gap-2">
@@ -769,7 +785,11 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
                     </button>
                 </div>
                 <div className="space-y-2">
-                    {recipe.packaging.map(pkg => (
+                    {recipe.packaging.map(pkg => {
+                        // Unidade do cadastro ao lado da quantidade, para
+                        // ficar claro se "1" é 1 metro, 1 rolo ou 1 unidade.
+                        const pkgData = packagingItems.find(p => p.id === pkg.packagingId);
+                        return (
                         <div key={pkg.id} className="grid grid-cols-1 md:grid-cols-3 gap-2 items-end">
                             <div className="md:col-span-2">
                                 <label className="text-xs text-brand-light-text dark:text-gray-400">Embalagem</label>
@@ -779,13 +799,14 @@ export const RecipePricer: React.FC<RecipePricerProps> = ({ ingredients, packagi
                             </div>
                             <div className="flex items-end gap-2">
                                 <div className="flex-grow">
-                                    <label className="text-xs text-brand-light-text dark:text-gray-400">Qtd.</label>
+                                    <label className="text-xs text-brand-light-text dark:text-gray-400">Qtd. ({pkgData?.unit ?? 'un'})</label>
                                     <input type="number" value={pkg.amount || ''} onChange={(e) => updatePackaging(pkg.id, 'amount', safeParseFloat(e.target.value))} className={inputFieldClasses} min="0" step="any" />
                                 </div>
                                 <button type="button" onClick={() => triggerRemovePackaging(pkg)} className="text-rose-400 hover:text-brand-primary p-2 rounded-full hover:bg-rose-100 dark:hover:bg-gray-600"><TrashIcon className="w-5 h-5" /></button>
                             </div>
                         </div>
-                    ))}
+                        );
+                    })}
                     {packagingItems.length === 0 && recipe.packaging.length === 0 && <p className="text-center text-brand-light-text dark:text-gray-400 italic py-2">Cadastre uma embalagem primeiro.</p>}
                 </div>
             </div>

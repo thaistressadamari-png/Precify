@@ -46,6 +46,12 @@ export const validateImportedEquipment = (parsedData: unknown): string | null =>
   if (!Array.isArray(parsedData)) {
     return 'O arquivo deve conter uma lista de equipamentos.';
   }
+  // (R5) Arquivo vazio rejeitado: importar `[]` apagaria a lista inteira após o modal.
+  if (parsedData.length === 0) {
+    return 'Arquivo vazio: o arquivo não contém nenhum equipamento.';
+  }
+  // (R5) IDs duplicados dentro do arquivo são rejeitados.
+  const seenIds = new Set<string>();
   for (let i = 0; i < parsedData.length; i++) {
     const item: unknown = parsedData[i];
     const label = `Item ${i + 1}`;
@@ -55,6 +61,8 @@ export const validateImportedEquipment = (parsedData: unknown): string | null =>
     const equip = item as Partial<Equipment>;
     const nameLabel = isNonEmptyString(equip.name) ? `"${equip.name}"` : `(posição ${i + 1})`;
     if (!isNonEmptyString(equip.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
+    if (seenIds.has(equip.id)) return `${label} ${nameLabel}: campo "id" duplicado no arquivo ("${equip.id}").`;
+    seenIds.add(equip.id);
     if (!isNonEmptyString(equip.name)) return `${label}: campo "name" ausente ou inválido.`;
     if (!isFiniteNumber(equip.price)) return `${label} "${equip.name}": campo "price" ausente ou inválido.`;
     if (equip.price < 0) return `${label} "${equip.name}": campo "price" não pode ser negativo (valor: ${equip.price}).`;
@@ -66,6 +74,14 @@ export const validateImportedEquipment = (parsedData: unknown): string | null =>
   }
   return null;
 };
+
+/**
+ * (R5) Normaliza equipamentos importados: item sem `quantity` passa a ter
+ * `quantity: 1` (o validador aceita a ausência; a normalização acontece aqui,
+ * antes de abrir o modal de confirmação da importação).
+ */
+export const normalizeImportedEquipment = (items: Equipment[]): Equipment[] =>
+  items.map((item) => ({ ...item, quantity: item.quantity ?? 1 }));
 
 export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
   equipment,
@@ -79,6 +95,9 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [equipmentIdToDelete, setEquipmentIdToDelete] = useState<string | null>(null);
   const [dataToImport, setDataToImport] = useState<Equipment[] | null>(null);
+  // (R3) Erro de importação em banner embutido (padrão Settings: estado local,
+  // sem alert() nativo), dispensável.
+  const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const triggerDelete = (id: string) => {
@@ -161,15 +180,16 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
           throw new Error(`Formato de arquivo inválido para equipamentos. ${validationError}`);
         }
 
-        setDataToImport(parsedData as Equipment[]);
+        setImportError(null);
+        setDataToImport(normalizeImportedEquipment(parsedData as Equipment[]));
       } catch (error) {
-        alert(`Erro ao importar arquivo: ${error instanceof Error ? error.message : String(error)}`);
+        setImportError(`Erro ao importar arquivo: ${error instanceof Error ? error.message : String(error)}`);
       } finally {
         if (event.target) event.target.value = '';
       }
     };
     reader.onerror = () => {
-      alert('Erro ao ler o arquivo.');
+      setImportError('Erro ao ler o arquivo.');
       if (event.target) event.target.value = '';
     };
     reader.readAsText(file);
@@ -204,7 +224,7 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             <button
               onClick={handleImportClick}
-              className="flex items-center justify-center gap-1.5 bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-3.5 rounded-xl shadow-sm transition-transform transform hover:scale-105 text-xs sm:text-sm"
+              className="flex items-center justify-center gap-1.5 bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-3.5 rounded-xl shadow-sm transition-transform transform hover:scale-105 text-sm min-h-11"
               title="Importar equipamentos de arquivo JSON"
             >
               <ArrowDownTrayIcon className="w-4 h-4" />
@@ -212,7 +232,7 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
             </button>
             <button
               onClick={handleExport}
-              className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 px-3.5 rounded-xl shadow-sm transition-transform transform hover:scale-105 text-xs sm:text-sm"
+              className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 px-3.5 rounded-xl shadow-sm transition-transform transform hover:scale-105 text-sm min-h-11"
               title="Exportar equipamentos para JSON"
             >
               <ArrowUpTrayIcon className="w-4 h-4" />
@@ -220,13 +240,20 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
             </button>
             <button
               onClick={onAddNew}
-              className="flex items-center justify-center gap-2 bg-brand-primary hover:bg-rose-700 text-white font-bold py-2.5 px-4 sm:px-5 rounded-xl shadow-md transition-transform transform hover:scale-105 text-xs sm:text-sm"
+              className="flex items-center justify-center gap-2 bg-brand-primary hover:bg-rose-700 text-white font-bold py-2.5 px-4 sm:px-5 rounded-xl shadow-md transition-transform transform hover:scale-105 text-sm min-h-11"
             >
               <PlusIcon className="w-5 h-5" />
               <span>Novo Equipamento</span>
             </button>
           </div>
         </div>
+
+        {importError && (
+          <div role="alert" className="bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-xl p-3 flex items-start justify-between gap-3 text-sm text-red-600 dark:text-red-300">
+            <span>{importError}</span>
+            <button type="button" onClick={() => setImportError(null)} aria-label="Fechar aviso de erro" className="flex-shrink-0 min-h-11 min-w-11 flex items-center justify-center rounded-lg hover:bg-red-100 dark:hover:bg-red-900/50 font-bold">×</button>
+          </div>
+        )}
 
         {/* Metric Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -347,12 +374,12 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
                     </div>
 
                     {/* Botões de Ação */}
-                    <div className="mt-4 pt-3 border-t border-rose-100 dark:border-gray-700 flex items-center justify-end gap-1.5">
+                    <div className="mt-4 pt-3 border-t border-rose-100 dark:border-gray-700 flex items-center justify-end gap-3">
                       <button
                         type="button"
                         onClick={() => onDuplicate(item)}
                         title="Duplicar Equipamento"
-                        className="text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 p-1.5 rounded-lg hover:bg-emerald-50 dark:hover:bg-gray-700 transition"
+                        className="text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 p-1.5 min-h-11 min-w-11 flex items-center justify-center rounded-lg hover:bg-emerald-50 dark:hover:bg-gray-700 transition"
                       >
                         <DocumentDuplicateIcon className="w-4 h-4" />
                       </button>
@@ -360,7 +387,7 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
                         type="button"
                         onClick={() => onEdit(item)}
                         title="Editar Equipamento"
-                        className="text-blue-600 hover:text-blue-700 dark:text-blue-400 p-1.5 rounded-lg hover:bg-blue-50 dark:hover:bg-gray-700 transition"
+                        className="text-blue-600 hover:text-blue-700 dark:text-blue-400 p-1.5 min-h-11 min-w-11 flex items-center justify-center rounded-lg hover:bg-blue-50 dark:hover:bg-gray-700 transition"
                       >
                         <PencilIcon className="w-4 h-4" />
                       </button>
@@ -368,7 +395,7 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
                         type="button"
                         onClick={() => triggerDelete(item.id)}
                         title="Excluir Equipamento"
-                        className="text-rose-500 hover:text-red-700 dark:text-rose-400 p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-gray-700 transition"
+                        className="text-rose-500 hover:text-red-700 dark:text-rose-400 p-1.5 min-h-11 min-w-11 flex items-center justify-center rounded-lg hover:bg-rose-50 dark:hover:bg-gray-700 transition"
                       >
                         <TrashIcon className="w-4 h-4" />
                       </button>
@@ -394,7 +421,7 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
                 <button
                   type="button"
                   onClick={onAddNew}
-                  className="mt-4 px-4 py-2 bg-brand-primary hover:bg-rose-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition transform hover:scale-105"
+                  className="mt-4 px-4 py-2 bg-brand-primary hover:bg-rose-700 text-white text-sm min-h-11 font-bold rounded-xl shadow-md transition transform hover:scale-105"
                 >
                   + Cadastrar Primeiro Equipamento
                 </button>
@@ -429,7 +456,7 @@ export const EquipmentManager: React.FC<EquipmentManagerProps> = ({
           onCancel={() => setDataToImport(null)}
           onConfirm={confirmImport}
           title="Importar Equipamentos"
-          message={`Foram encontrados ${dataToImport.length} equipamento(s) no arquivo. Deseja substituir os atuais?`}
+          message="A importação substituirá TODOS os seus equipamentos atuais. Esta ação não pode ser desfeita. Deseja continuar?"
         />
       )}
     </>

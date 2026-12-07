@@ -311,6 +311,15 @@ export const scanQrFromImage = async (imageFileOrBase64: File | string): Promise
   });
 };
 
+// "pote"/"caixa"/"saco" também são o recipiente de venda de um
+// ingrediente — só indicam EMBALAGEM quando NÃO são seguidos de
+// peso/volume (rodada 3, R10): "DOCE DE LEITE POTE 400G", "LEITE
+// CONDENSADO CAIXA 395G" e "FARINHA DE TRIGO SACO 5KG" são ingrediente;
+// "SACO 20X29" (dimensão) ou "CAIXA 12UN" (contagem) continuam
+// embalagem. O peso/volume pode vir depois de outras palavras
+// ("SACO DE FARINHA 5KG") — [^\d]* atravessa o meio sem pular dígitos.
+const CONTAINER_AS_INGREDIENT_RE = /\b(?:pote|caixa|saco)\b[^\d]*\d+(?:[.,]\d+)?\s*(?:gramas?|gr|g|kilos?|quilos?|kg|litros?|lt|ml|ls?)\b/;
+
 // Heuristic to detect if a product name is likely packaging vs ingredient
 // vs equipment. Usa as listas canônicas exportadas acima (M31).
 export const guessCategory = (name: string): 'ingredient' | 'packaging' | 'equipment' => {
@@ -320,6 +329,8 @@ export const guessCategory = (name: string): 'ingredient' | 'packaging' | 'equip
   // GELADO) — só como palavra inteira: "emb" solto casaria com "novembro"
   // ou "dezembro" (rodada 2, F5).
   if (/\bemb\b/.test(lower)) return 'packaging';
+  // Recipiente de venda do ingrediente (ver acima): não é embalagem.
+  if (CONTAINER_AS_INGREDIENT_RE.test(lower)) return 'ingredient';
   return PACKAGING_KEYWORDS.some(kw => lower.includes(kw)) ? 'packaging' : 'ingredient';
 };
 
@@ -339,16 +350,31 @@ export const guessPackageSpecs = (
   const kgMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(kg|kilos?|quilos?)\b/);
   const mlMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(ml|mls)\b/);
   const lMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(l|lt|litros?)\b/);
+  // Metros no nome (rodada 3, R11): "10MX07MM" (10 m x 7 mm), "100M",
+  // "7,5M". O "m" precisa ser seguido de "x" (dimensão, ex.: 10MX07MM)
+  // ou de fim de palavra — sem isso "15MM" (largura) casaria como 15 m.
+  const mMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*m(?:x|\b)/);
   const unMatch = lower.match(/(\d+)\s*(un|und|unid|unidades|pecas?|peças?)\b/);
+
+  // Unidade bruta da linha fiscal: a venda por KG com nome em gramas
+  // (item 3) tem o Vl. Unit. POR KG, não por pacote.
+  const rawUnitIsKg = ['kg', 'k', 'kilo', 'kilos', 'quilo', 'quilos'].includes(normalizedRawUnit);
 
   // 1. Grams matched in title (e.g. 200g, 300g, 395g, 500g)
   if (gramMatch) {
     const val = safeParseFloat(gramMatch[1]);
     if (!isNaN(val) && val > 0) {
+      // F9 (rodada 3): nome em gramas vendido por kg — o unitPrice é o
+      // preço POR KG; o preço do pacote é o total pago (ou Qtde x unit.,
+      // quando o total não veio). Ex.: "MANTEIGA 500G", 0,5 KG a
+      // R$ 30,00/kg → pacote 500g a R$ 15,00 (não R$ 30,00).
+      const price = rawUnitIsKg
+        ? (totalPrice > 0 ? totalPrice : quantity * unitPrice)
+        : (unitPrice > 0 ? unitPrice : (quantity > 0 ? totalPrice / quantity : totalPrice));
       return {
         amount: val,
         unit: 'g',
-        price: unitPrice > 0 ? unitPrice : (quantity > 0 ? totalPrice / quantity : totalPrice)
+        price
       };
     }
   }
@@ -389,19 +415,36 @@ export const guessPackageSpecs = (
     }
   }
 
-  // 5. Units matched in title (e.g. 12un, 1un)
+  // 5. Meters matched in title (e.g. 10MX07MM -> 10m, 100M, 7,5M)
+  // Depois de g/kg/ml/l (um nome pode trazer os dois) e antes de "un":
+  // o comprimento é o tamanho do pacote (rolo de fita/filme, papel).
+  if (mMatch) {
+    const val = safeParseFloat(mMatch[1]);
+    if (!isNaN(val) && val > 0) {
+      return {
+        amount: val,
+        unit: 'm',
+        price: unitPrice > 0 ? unitPrice : (quantity > 0 ? totalPrice / quantity : totalPrice)
+      };
+    }
+  }
+
+  // 6. Units matched in title (e.g. 12un, 1un)
   if (unMatch) {
     const val = parseInt(unMatch[1], 10);
     if (!isNaN(val) && val > 0) {
       return {
         amount: val,
         unit: 'un',
-        price: unitPrice > 0 ? unitPrice : totalPrice
+        // F10 (rodada 3): com unitPrice 0, o preço do pacote é o total
+        // dividido pela quantidade (não o total inteiro). Ex.: 40UND,
+        // 2x, total R$ 21,58, unit. 0 → R$ 10,79.
+        price: unitPrice > 0 ? unitPrice : (quantity > 0 ? totalPrice / quantity : totalPrice)
       };
     }
   }
 
-  // 6. Check explicit raw unit from receipt line
+  // 7. Check explicit raw unit from receipt line
   if (normalizedRawUnit === 'kg' || lower.endsWith(' k') || lower.endsWith(' kg') || lower.includes('/kg') || lower.includes(' kg ')) {
     return {
       amount: quantity > 0 ? quantity : 1,
@@ -579,6 +622,9 @@ export const parseNfeXml = (xmlText: string): ParsedReceiptData => {
 export const fetchNfceFromUrl = async (url: string): Promise<ParsedReceiptData> => {
   console.log('📡 [RECEIPT SCANNER] Iniciando requisição para /api/fetch-nfce-url...');
   console.log('🔗 [RECEIPT SCANNER] URL do cupom:', url);
+  // R7 (rodada 3): sem timeout a consulta podia travar para sempre — 60 s.
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 60_000);
   let response: globalThis.Response;
   try {
     response = await fetch('/api/fetch-nfce-url', {
@@ -586,11 +632,17 @@ export const fetchNfceFromUrl = async (url: string): Promise<ParsedReceiptData> 
       headers: {
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ url })
+      body: JSON.stringify({ url }),
+      signal: controller.signal
     });
   } catch (err: any) {
     console.error('❌ [RECEIPT SCANNER] Erro de rede ao chamar /api/fetch-nfce-url:', err);
+    if (err?.name === 'AbortError') {
+      throw new Error('Tempo esgotado ao consultar a SEFAZ (60 s). Tente novamente.');
+    }
     throw new Error('Não foi possível conectar ao servidor para consultar o QR Code da SEFAZ.');
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   console.log(`📡 [RECEIPT SCANNER] Resposta recebida da API: Status ${response.status}`);
@@ -660,19 +712,32 @@ export const parseReceiptImageWithGemini = async (imageBase64: string, mimeType:
   return data as ParsedReceiptData;
 };
 
+// Linha que é só um fragmento de tamanho ("200G", "7,5M", "40UN"): o fim
+// de um nome de item quebrado em duas linhas (A2, rodada 3).
+const SIZE_FRAGMENT_RE = /^\d+(?:[.,]\d+)?\s*(?:gramas?|gr|g|kilos?|quilos?|kg|litros?|lt|ml|ls?|un|und|unid|unidades?|m|mm|cm)\b/i;
+
+// Corta o valor capturado de "Forma de pagamento:" em "Valor"/"Total"
+// (M2, rodada 3): "Cartão de Crédito Valor: 51,02" → "Cartão de Crédito".
+const cleanPaymentValue = (raw: string): string =>
+  raw.split(/\b(?:Valor|Total|Subtotal)\b/i)[0].trim().replace(/[:\-–—.,\s]+$/, '').trim();
+
 // Parse plain text or copied content from SEFAZ portal / NFC-e websites
 export const parseNfceTextContent = (textContent: string): ParsedReceiptData => {
-  // Pre-process & re-stitch line-broken fields from SEFAZ table copies
+  // Pre-process & re-stitch line-broken fields from SEFAZ table copies.
+  // "Qtd.:" vale tanto quanto "Qtde.:" (M3) e o ponto após "Vl" é
+  // opcional (M4): "Vl Unit." sem ponto também costura/parseia.
   const normalizedText = textContent
-    .replace(/Vl\.\s*Total:?\s*[\r\n]+\s*([\d.,]+)/gi, 'Vl. Total: $1')
-    .replace(/Vl\.\s*Total:?\s*[\r\n]+/gi, 'Vl. Total: ')
-    .replace(/Vl\.\s*Unit\.?:?\s*[\r\n]+\s*([\d.,]+)/gi, 'Vl. Unit.: $1')
+    .replace(/Vl\.?\s*Total:?\s*[\r\n]+\s*([\d.,]+)/gi, 'Vl. Total: $1')
+    .replace(/Vl\.?\s*Total:?\s*[\r\n]+/gi, 'Vl. Total: ')
+    .replace(/Vl\.?\s*Unit\.?:?\s*[\r\n]+\s*([\d.,]+)/gi, 'Vl. Unit.: $1')
     .replace(/UN:?\s*[\r\n]+\s*([A-Za-z0-9]+)/gi, 'UN: $1')
-    .replace(/Qtde\.?:?\s*[\r\n]+\s*([\d.,]+)/gi, 'Qtde.: $1');
+    .replace(/Qtd(?:e)?\.?:?\s*[\r\n]+\s*([\d.,]+)/gi, 'Qtde.: $1');
 
   const lines = normalizedText.split('\n').map((l) => l.trim()).filter(Boolean);
+  const warnings: string[] = [];
   let supplier = 'Fornecedor / NFC-e';
   let cnpj: string | undefined;
+  let keyCnpj: string | undefined;
   let totalAmount = 0;
   let accessKey: string | undefined;
   // M13: sem linha "Emissão:" a data fica indefinida — não forçar dia 01 a
@@ -682,73 +747,182 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
   let nfcNumber: string | undefined;
   let series: string | undefined;
   let paymentMethod = 'Não informado';
+  let isCaptchaRequired: boolean | undefined;
   const items: ParsedReceiptData['items'] = [];
 
-  // Check 44-digit access key
-  const cleanAll = textContent.replace(/[\s.-]/g, '');
-  const keyMatch = cleanAll.match(/\b\d{44}\b/) || textContent.match(/Chave\s*(?:de\s*Acesso)?:?\s*([\d\s.-]{44,60})/i);
-  if (keyMatch) {
-    accessKey = (keyMatch[1] || keyMatch[0]).replace(/[\s.-]/g, '');
-    if (accessKey.length === 44) {
-      const rawCnpj = accessKey.substring(6, 20);
-      cnpj = rawCnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
-      series = accessKey.substring(22, 25).replace(/^0+/, '');
-      nfcNumber = accessKey.substring(25, 34).replace(/^0+/, '');
+  // B1 (rodada 3): a página da SEFAZ com CAPTCHA não traz itens — avisar
+  // em vez de importar 0 itens em silêncio.
+  if (/captcha/i.test(textContent)) {
+    isCaptchaRequired = true;
+    warnings.push('a SEFAZ pediu verificação (CAPTCHA) — complete a verificação e cole o texto novamente');
+  }
+
+  // Check 44-digit access key — extraída ANTES de remover os separadores
+  // (agente 4, rodada 3): o `replace(/[\s.-]/g, '')` destrói as fronteiras
+  // `\b` do regex de 44 dígitos, e uma chave nua colada no texto sumia.
+  // Varre linha a linha: a chave pode vir espaçada, com pontos/traços ou
+  // dentro da URL do QR (`p=<chave>|2|1|1|`, cujos dígitos extras do pipe
+  // ficam depois dos 44 da chave).
+  const keyOccurrences: Array<{ line: number; key: string }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const digitsOnly = lines[i].replace(/\D/g, '');
+    const m = digitsOnly.match(/\d{44}/);
+    if (m) keyOccurrences.push({ line: i, key: m[0] });
+  }
+  const distinctKeys: string[] = [];
+  for (const occ of keyOccurrences) {
+    if (!distinctKeys.includes(occ.key)) distinctKeys.push(occ.key);
+  }
+  accessKey = distinctKeys[0];
+  if (!accessKey) {
+    // Fallbacks: rótulo "Chave de Acesso:" e o regex antigo sobre o texto
+    // sem separadores (só casa quando os dígitos totais são 44).
+    const labeled = textContent.match(/Chave\s*(?:de\s*Acesso)?:?\s*([\d\s.-]{44,60})/i);
+    const labeledKey = labeled ? (labeled[1] || '').replace(/[\s.-]/g, '') : '';
+    if (labeledKey.length === 44) accessKey = labeledKey;
+  }
+  if (!accessKey) {
+    const cleanAll = textContent.replace(/[\s.-]/g, '');
+    const keyMatch = cleanAll.match(/\b\d{44}\b/);
+    if (keyMatch) accessKey = keyMatch[0];
+  }
+  if (accessKey && accessKey.length === 44) {
+    const rawCnpj = accessKey.substring(6, 20);
+    keyCnpj = rawCnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
+    series = accessKey.substring(22, 25).replace(/^0+/, '');
+    nfcNumber = accessKey.substring(25, 34).replace(/^0+/, '');
+    // A1 (rodada 3): validar o DV — chave inválida é MANTIDA (ainda
+    // identifica o cupom), mas a revisão avisa para conferir na nota.
+    if (!validateAccessKeyMod11(accessKey)) {
+      warnings.push('chave de acesso com dígito verificador inválido — confira na nota');
+    }
+    // UF inexistente na tabela (M12): avisar, sem tocar no validador.
+    const ufCode = accessKey.substring(0, 2);
+    if (!(ufCode in ACCESS_KEY_UF_NAMES)) {
+      warnings.push(`código de UF da chave de acesso (${ufCode}) não reconhecido`);
     }
   }
 
-  // Find Supplier and CNPJ in text headers
-  for (let i = 0; i < Math.min(lines.length, 15); i++) {
+  // Find Supplier and CNPJ in text headers — varre o TEXTO INTEIRO (A3,
+  // rodada 3), não só as 15 primeiras linhas: o cabeçalho pode vir depois
+  // de linhas de aviso da SEFAZ. Primeiro achado vence (o emitente está no
+  // cabeçalho; um segundo cupom colado não sobrescreve).
+  let headerCnpjFound = false;
+  for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
-    const cnpjMatch = l.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/);
-    if (cnpjMatch) {
-      cnpj = cnpjMatch[0];
-      if (i > 0) {
-        const candidate = lines[i - 1];
-        if (
-          !candidate.toLowerCase().includes('documento') &&
-          !candidate.toLowerCase().includes('nfc-e') &&
-          !candidate.toLowerCase().includes('secretaria')
-        ) {
-          supplier = candidate;
+    if (!headerCnpjFound) {
+      const cnpjMatch = l.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/);
+      if (cnpjMatch) {
+        cnpj = cnpjMatch[0];
+        headerCnpjFound = true;
+        if (i > 0) {
+          const candidate = lines[i - 1];
+          if (
+            !/^\d+$/.test(candidate) &&
+            !candidate.toLowerCase().includes('documento') &&
+            !candidate.toLowerCase().includes('nfc-e') &&
+            !candidate.toLowerCase().includes('secretaria')
+          ) {
+            supplier = candidate;
+          }
         }
       }
     }
-    const dateMatch = l.match(/(?:Emiss[aã]o|Data):\s*(\d{2})\/(\d{2})\/(\d{4})/i);
-    if (dateMatch) {
-      date = `${dateMatch[3]}-${dateMatch[2]}-${dateMatch[1]}`;
+    if (!date) {
+      const dateMatch = l.match(/(?:Emiss[aã]o|Data):\s*(\d{2})\/(\d{2})\/(\d{4})/i);
+      if (dateMatch) {
+        date = `${dateMatch[3]}-${dateMatch[2]}-${dateMatch[1]}`;
+      }
     }
   }
+  if (!cnpj && keyCnpj) cnpj = keyCnpj;
+
+  // M6 (rodada 3): dois cupons colados — segunda chave distinta ou segunda
+  // "Emissão:". Só o primeiro é importado; o resto do texto é ignorado
+  // na leitura de itens, totais e pagamento.
+  const emissaoLines: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/Emiss[aã]o\s*:/i.test(lines[i])) emissaoLines.push(i);
+  }
+  let cutIndex: number | null = null;
+  if (distinctKeys.length > 1) {
+    const second = keyOccurrences.find((o) => o.key === distinctKeys[1]);
+    if (second) cutIndex = second.line;
+  }
+  if (emissaoLines.length > 1) {
+    const secondEmissao = emissaoLines[1];
+    cutIndex = cutIndex === null ? secondEmissao : Math.min(cutIndex, secondEmissao);
+  }
+  if (cutIndex !== null) {
+    warnings.push('parece haver mais de um cupom no texto — só o primeiro foi importado');
+  }
+  const parseLines = cutIndex === null ? lines : lines.slice(0, cutIndex);
+
+  // Totais do cupom com prioridade (A4, rodada 3): "Valor a pagar" vence
+  // "Valor Total", que vence o "TOTAL" genérico. O total salvo continua
+  // sendo a soma dos itens (decisão A4) — só o parse melhora.
+  let totalValorAPagar: number | undefined;
+  let totalValorTotal: number | undefined;
+  let totalGeneric: number | undefined;
 
   // Parse SEFAZ items pattern:
   // ITEM NAME (Código: ...)
   // Qtde.: 1 UN: UN Vl. Unit.: 2,15 Vl. Total: 2,15
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  for (let i = 0; i < parseLines.length; i++) {
+    const line = parseLines[i];
     const itemDetailsMatch = line.match(
-      /Qtde\.?:?\s*([\d.,]+)\s*UN:?\s*([A-Za-z0-9]+)\s*Vl\.\s*Unit\.?:?\s*([\d.,]+)(?:\s*Vl\.\s*Total:?\s*([\d.,]+)?)?/i
+      /Qtd(?:e)?\.?:?\s*([\d.,]+)\s*UN:?\s*([A-Za-z0-9]+)\s*Vl\.?\s*Unit\.?:?\s*([\d.,]+)(?:\s*Vl\.?\s*Total:?\s*([\d.,]+)?)?/i
     );
 
     if (itemDetailsMatch) {
-      // Find item name by checking previous lines
+      // Find item name by checking previous lines (A2): a linha com
+      // "(Código: ...)" é o nome — ignora linhas extras entre ela e o
+      // Qtde; sem código, vale a linha válida mais próxima. A busca para
+      // na linha de detalhe do item anterior (limite do cupom). Linha só
+      // de dígitos é o código de barras em linha própria, nunca o nome.
       let rawName = 'Item sem descrição';
       let code = '';
-
+      let nameIdx = -1;
+      let fallbackIdx = -1;
       for (let k = i - 1; k >= Math.max(0, i - 3); k--) {
-        const candidate = lines[k];
-        if (
-          !candidate.toLowerCase().includes('qtde') &&
-          !candidate.toLowerCase().includes('vl. total') &&
-          !candidate.toLowerCase().includes('documento')
-        ) {
-          const codeMatch = candidate.match(/\(C[oó]digo:\s*([^\)]+)\)/i);
-          if (codeMatch) code = codeMatch[1].trim();
-          const cleanCandidate = candidate.replace(/\(C[oó]digo:[^\)]+\)/i, '').trim();
-          if (cleanCandidate) {
-            rawName = cleanCandidate;
+        const candidate = parseLines[k];
+        if (/^\d+$/.test(candidate)) continue;
+        const lowerCandidate = candidate.toLowerCase();
+        if (lowerCandidate.includes('qtd')) break;
+        if (lowerCandidate.includes('vl. total') || lowerCandidate.includes('documento')) continue;
+        if (candidate.replace(/\(C[oó]digo:[^\)]+\)/i, '').trim()) {
+          if (fallbackIdx === -1) fallbackIdx = k;
+          if (/\(C[oó]digo:/i.test(candidate)) {
+            nameIdx = k;
             break;
           }
         }
+      }
+      const chosenIdx = nameIdx !== -1 ? nameIdx : fallbackIdx;
+      if (chosenIdx !== -1) {
+        const chosen = parseLines[chosenIdx];
+        const codeMatch = chosen.match(/\(C[oó]digo:\s*([^\)]+)\)/i);
+        if (codeMatch) code = codeMatch[1].trim();
+        let cleanChosen = chosen.replace(/\(C[oó]digo:[^\)]+\)/i, '').trim();
+        // Fragmento de tamanho sozinho ("200G") é o fim do nome — juntar
+        // com a linha anterior válida.
+        if (SIZE_FRAGMENT_RE.test(cleanChosen)) {
+          for (let j = chosenIdx - 1; j >= Math.max(0, i - 4); j--) {
+            const prev = parseLines[j];
+            if (/^\d+$/.test(prev)) continue;
+            const prevLower = prev.toLowerCase();
+            if (prevLower.includes('qtd')) break;
+            if (prevLower.includes('vl. total') || prevLower.includes('documento')) continue;
+            const prevCode = prev.match(/\(C[oó]digo:\s*([^\)]+)\)/i);
+            if (prevCode && !code) code = prevCode[1].trim();
+            const prevClean = prev.replace(/\(C[oó]digo:[^\)]+\)/i, '').trim();
+            if (prevClean) {
+              cleanChosen = `${prevClean} ${cleanChosen}`;
+              break;
+            }
+          }
+        }
+        rawName = cleanChosen;
       }
 
       const quantity = safeParseFloat(itemDetailsMatch[1]) || 1;
@@ -758,8 +932,8 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
       let totalPrice = itemDetailsMatch[4] ? safeParseFloat(itemDetailsMatch[4]) : 0;
 
       // If totalPrice was on the next line (e.g. line i+1 is "5,39")
-      if (!totalPrice && i + 1 < lines.length) {
-        const nextLineVal = lines[i + 1].trim();
+      if (!totalPrice && i + 1 < parseLines.length) {
+        const nextLineVal = parseLines[i + 1].trim();
         if (/^[\d.,]+$/.test(nextLineVal)) {
           totalPrice = safeParseFloat(nextLineVal);
         }
@@ -813,21 +987,45 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
     // M4: "Vl. Total:" é o total de UM item (linha de detalhe), nunca o
     // total do cupom — o regex de total do cupom não pode casar com ele.
     // Sem essa guarda, o total do cupom virava o total do primeiro item.
-    const isItemTotalLine = /Vl\.\s*Total/i.test(line);
-    const totalMatch = !isItemTotalLine
-      ? line.match(/(?:Valor\s+a\s+pagar|Valor\s+Total|Total\s+R\$|TOTAL)\s*R?\$?:?\s*([\d.,]+)/i)
-      : null;
-    if (totalMatch && !totalAmount) {
-      totalAmount = safeParseFloat(totalMatch[1]);
+    // O `\b` antes de TOTAL impede "Subtotal" de casar (A4/M5).
+    const isItemTotalLine = /Vl\.?\s*Total/i.test(line);
+    if (!isItemTotalLine) {
+      if (totalValorAPagar === undefined) {
+        const m = line.match(/\bValor\s+a\s+pagar\b[^0-9]*([\d.,]+)/i);
+        if (m) totalValorAPagar = safeParseFloat(m[1]);
+      }
+      if (totalValorTotal === undefined) {
+        const m = line.match(/\bValor\s+Total\s*(?:dos\s+Produtos\s+)?R?\$?:?\s*([\d.,]+)/i);
+        if (m) totalValorTotal = safeParseFloat(m[1]);
+      }
+      if (totalGeneric === undefined) {
+        const m = line.match(/\bTOTAL\b\s*(?:R\$|:)?\s*([\d.,]+)/i);
+        if (m) totalGeneric = safeParseFloat(m[1]);
+      }
     }
-    const payMatch = line.match(/Forma\s+de\s+pagamento:?\s*([A-Za-zÀ-ÿ\s]+)/i);
+    // Pagamento (M1/M2): se a linha "Forma de pagamento:" não trouxer o
+    // valor, olhar a linha seguinte; o valor capturado é cortado em
+    // "Valor"/"Total" ("Cartão de Crédito Valor: 51,02" → "Cartão de
+    // Crédito").
+    const payMatch = line.match(/Forma\s+de\s+pagamento:?\s*([A-Za-zÀ-ÿ\s]*)/i);
     if (payMatch) {
-      paymentMethod = payMatch[1].trim();
+      let value = cleanPaymentValue(payMatch[1] || '');
+      if (!value && i + 1 < parseLines.length) {
+        value = cleanPaymentValue(parseLines[i + 1]);
+      }
+      if (value) paymentMethod = value;
     }
   }
 
+  totalAmount = totalValorAPagar ?? totalValorTotal ?? totalGeneric ?? 0;
+
   if (totalAmount === 0 && items.length > 0) {
     totalAmount = items.reduce((sum, item) => sum + item.totalPrice, 0);
+  }
+
+  // M7: sem "Emissão:" a data fica indefinida (a revisão usa hoje) — avisar.
+  if (!date) {
+    warnings.push('data de emissão não encontrada — será usada a data de hoje');
   }
 
   return {
@@ -839,6 +1037,8 @@ export const parseNfceTextContent = (textContent: string): ParsedReceiptData => 
     series,
     totalAmount,
     paymentMethod,
+    ...(isCaptchaRequired !== undefined ? { isCaptchaRequired } : {}),
+    ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}),
     items
   };
 };
@@ -890,9 +1090,9 @@ const tokenizeProductName = (name: string): string[] => {
 // o número vem grudado (ou quase) em m/mm/cm/mx/X. São medidas, não
 // variantes — não entram no escore (recall/extra), para a dimensão do
 // cupom não bloquear o vínculo quando o cadastro não a repete (ex.: fita
-// 10MX22MM vs cadastro "Fita Cetim Cor 25"). CONTINUAM valendo na
-// checagem de números conflitantes abaixo (20x29 vs 15x22 rejeita), e
-// números seguidos de outra unidade (350g, 200g, 1kg) NÃO são dimensão.
+// 10MX22MM vs cadastro "Fita Cetim Cor 25"). Na checagem dura valem só
+// por CONFLITO (20x29 vs 15x22 rejeita), e números seguidos de outra
+// unidade (350g, 200g, 1kg) NÃO são dimensão.
 const extractDimensionNumbers = (name: string): Set<string> => {
   const cleaned = cleanProductName(name);
   const dims = new Set<string>();
@@ -902,25 +1102,128 @@ const extractDimensionNumbers = (name: string): Set<string> => {
   return dims;
 };
 
-// Tokens usados no escore: os tokens do nome, menos os números de
-// dimensão (ver acima). Os números de variante (cor 25, 350g) ficam.
+// Números seguidos de "%" no nome original ("Creme de Leite Piracanjuba
+// 15%"): teor, não variante. O "%" some na limpeza (vira espaço), por
+// isso a extração usa o nome cru. Como a dimensão, não entra no escore e
+// na checagem dura só vale por conflito (10% vs 15% rejeita).
+export const extractPercentNumbers = (name: string): Set<number> => {
+  const percents = new Set<number>();
+  const re = /(\d+(?:[.,]\d+)?)\s*%/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(name.toLowerCase())) !== null) {
+    const val = safeParseFloat(m[1]);
+    if (!isNaN(val)) percents.add(val);
+  }
+  return percents;
+};
+
+// Números de PESO/VOLUME ("200g", "1kg", "395g", "30ml", "1l"): tamanho
+// do pacote, não variante. Não entram no escore; na checagem dura só
+// valem por conflito (300g vs 200g rejeita) — omitir o tamanho não
+// bloqueia ("CREME DE LEITE I" vincula "Creme de Leite Piracanjuba 200g").
+export const extractSizeNumbers = (name: string): Set<number> => {
+  const cleaned = cleanProductName(name);
+  const sizes = new Set<number>();
+  const re = /(\d+(?:[.,]\d+)?)\s*(?:gramas?|gr|g|kilos?|quilos?|kg|litros?|lt|ml|ls?)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cleaned)) !== null) {
+    const val = safeParseFloat(m[1]);
+    if (!isNaN(val)) sizes.add(val);
+  }
+  return sizes;
+};
+
+// Números de CONTAGEM ("40un", "12unid", "3cx", "2pct"): quantidade por
+// pacote, não variante. Mesmo tratamento: fora do escore, na checagem
+// dura só por conflito (20un vs 40un rejeita).
+export const extractCountNumbers = (name: string): Set<number> => {
+  const cleaned = cleanProductName(name);
+  const counts = new Set<number>();
+  const re = /(\d+(?:[.,]\d+)?)\s*(?:unidades?|unid|und|un|pecas?|pct|cx)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cleaned)) !== null) {
+    const val = safeParseFloat(m[1]);
+    if (!isNaN(val)) counts.add(val);
+  }
+  return counts;
+};
+
+// Todos os números de MEDIDA de um nome (dimensão, %, peso/volume,
+// contagem), como valores numéricos — "07" e "7" são o mesmo número.
+const measurementNumberValues = (name: string): Set<number> => {
+  const values = new Set<number>();
+  for (const v of extractDimensionNumbers(name)) values.add(Number(v));
+  for (const v of extractPercentNumbers(name)) values.add(v);
+  for (const v of extractSizeNumbers(name)) values.add(v);
+  for (const v of extractCountNumbers(name)) values.add(v);
+  return values;
+};
+
+// Classifica cada número do nome: 'bare' é variante (cor 25, cor 71,
+// 1354) e 'dimension' | 'percent' | 'size' | 'count' é medida.
+// Precedência: % > dimensão > peso/volume > contagem > variante (um mesmo
+// valor com duas unidades é caso raro e não muda o resultado).
+type ProductNumberKind = 'dimension' | 'percent' | 'size' | 'count' | 'bare';
+const classifyProductNumbers = (name: string): Array<{ value: number; kind: ProductNumberKind }> => {
+  const dims = new Set([...extractDimensionNumbers(name)].map(Number));
+  const percents = extractPercentNumbers(name);
+  const sizes = extractSizeNumbers(name);
+  const counts = extractCountNumbers(name);
+  return tokenizeProductName(name)
+    .filter((tok) => /^\d+$/.test(tok))
+    .map((tok) => {
+      const value = Number(tok);
+      const kind: ProductNumberKind =
+        percents.has(value) ? 'percent'
+        : dims.has(value) ? 'dimension'
+        : sizes.has(value) ? 'size'
+        : counts.has(value) ? 'count'
+        : 'bare';
+      return { value, kind };
+    });
+};
+
+// Tokens usados no escore: os tokens do nome, menos os números de MEDIDA
+// (dimensão, %, peso/volume, contagem — ver acima). Os números de
+// variante (cor 25, 1354) ficam: são eles que diferenciam os produtos.
 const scoringTokens = (name: string): string[] => {
-  const dims = extractDimensionNumbers(name);
+  const measurements = measurementNumberValues(name);
   return tokenizeProductName(name).filter(
-    (tok) => !(/^\d+$/.test(tok) && dims.has(tok))
+    (tok) => !(/^\d+$/.test(tok) && measurements.has(Number(tok)))
   );
 };
+
+// Palavras de COR (variante por palavra, como corante vermelho vs azul).
+// "rosa" NÃO entra: é marca ("Farinha de Trigo Rosa") e colidiria com a
+// cor. Comparação sempre sobre tokens normalizados (sem acento).
+const COLOR_WORDS = new Set([
+  'vermelho', 'vermelha', 'vermelhos', 'vermelhas',
+  'azul', 'azuis', 'verde', 'verdes',
+  'amarelo', 'amarela', 'amarelos', 'amarelas',
+  'branco', 'branca', 'brancos', 'brancas',
+  'preto', 'preta', 'pretos', 'pretas',
+  'roxo', 'roxa', 'roxos', 'roxas',
+  'laranja', 'laranjas', 'marrom', 'marrons',
+  'cinza', 'cinzas', 'lilas', 'dourado', 'dourada', 'dourados', 'douradas',
+  'prateado', 'prateada', 'prateados', 'prateadas',
+  'bege', 'beges', 'vinho', 'coral', 'salmao', 'turquesa', 'magenta',
+  'violeta', 'violetas', 'prata', 'ouro'
+]);
+const colorWords = (name: string): Set<string> =>
+  new Set(tokenizeProductName(name).filter((tok) => COLOR_WORDS.has(tok)));
 
 // Um token do cupom casa com o cadastro por igualdade exata, ou — para
 // abreviações do cupom ("cond" -> "condensado", "venturel" -> "venturelli")
 // — por substring, só para tokens com 4+ letras. Abreviações CURTAS
 // (2-3 letras: "cr" -> "creme", "far" -> "farinha", "mant" -> "manteiga")
 // casam por PREFIXO, nos dois sentidos (o cadastro também pode trazer a
-// forma abreviada). Números só casam exatos. Prefixo curto + limiar 0,8 +
-// checagem de números continuam barrando os falsos positivos da rodada 1.
+// forma abreviada). Números casam NUMERICAMENTE ("07" == "7", rodada 3,
+// R1) — nunca por substring/prefixo.
 const tokenMatches = (rawTok: string, targetTokens: string[]): boolean => {
   if (targetTokens.includes(rawTok)) return true;
-  if (/^\d+$/.test(rawTok)) return false; // número só casa exato
+  if (/^\d+$/.test(rawTok)) {
+    return targetTokens.some((tt) => /^\d+$/.test(tt) && Number(tt) === Number(rawTok));
+  }
   return targetTokens.some((tt) => {
     if (/^\d+$/.test(tt)) return false;
     if (rawTok.length < 4 || tt.length < 4) {
@@ -931,16 +1234,22 @@ const tokenMatches = (rawTok: string, targetTokens: string[]): boolean => {
 };
 
 // Automatic Fuzzy Matching to link with existing ingredients or packaging.
-// Regras (H1, rodada 2): limiar 0,8 (era 0,4); números são discriminadores
-// fortes — se o CADASTRO traz um número que o cupom não tem (cor 71 vs
-// cupom cor 24, saco 15x22 vs 20x29), não casa de jeito nenhum. Antes a
-// checagem era no sentido contrário (todo número do cupom no cadastro), o
-// que rejeitava dimensões que só o cupom traz (fita 10MX22MM vs cadastro
-// "Fita Cetim Cor 25") e abreviações com número. Números de dimensão não
-// entram no escore (ver scoringTokens); palavras que diferem penalizam o
-// escore (palavras a mais no cadastro, como marca/tamanho, penalizam
-// pouco; palavra divergente no cupom já derruba o recall e, com o limiar
-// 0,8, impede o vínculo errado).
+// Regras (H1, rodada 2; R1, rodada 3):
+// - Números de VARIANTE do cadastro (cor 25, cor 71, 1354) têm que existir
+//   no cupom, comparados numericamente ("07" == "7") — variante errada
+//   nunca vincula.
+// - Números de MEDIDA do cadastro (dimensão 22mm, % 15%, peso 200g,
+//   contagem 40un) só bloqueiam por CONFLITO: o cupom traz um número do
+//   MESMO tipo com valor diferente (15mm vs 22mm, 300g vs 200g). Omitir
+//   a medida não bloqueia.
+// - Recall = cobertura dos tokens DO CADASTRO (limiar 0,6): o ruído do
+//   cupom (8, ca, prp, gt, lim...) não derruba o escore — "FAR TRIGO
+//   ROSA 8CA PRP 1KG", "MANT CATUPIRY EX S SAL TAB200" e "L COND MOCA
+//   LT 15 GT E LIM 395" vinculam. O limiar 0,6 (não 0,8) é o mínimo que
+//   os casos reais exigem: "L COND MOCA..." e "CREME DE LEITE I" cobrem
+//   2/3 dos tokens do cadastro.
+// - Conflito de COR por palavra (corante vermelho vs azul) rejeita, como
+//   os números de variante.
 export const findBestMatch = (
   rawName: string,
   category: 'ingredient' | 'packaging',
@@ -950,9 +1259,12 @@ export const findBestMatch = (
   const rawTokens = tokenizeProductName(rawName);
   if (rawTokens.length === 0) return null;
 
-  // Tokens do escore (sem números de dimensão).
+  // Tokens do escore (sem números de medida).
   const rawScoringTokens = scoringTokens(rawName);
   if (rawScoringTokens.length === 0) return null;
+
+  const rawNumbers = classifyProductNumbers(rawName);
+  const rawColors = colorWords(rawName);
 
   const targetList = category === 'ingredient'
     ? ingredients.map(i => ({ id: i.id, name: i.name }))
@@ -964,23 +1276,33 @@ export const findBestMatch = (
     const targetTokens = tokenizeProductName(item.name);
     if (targetTokens.length === 0) continue;
 
-    // Números do cadastro (exceto "1", que é só quantidade) têm que
-    // existir no cupom — variante diferente não pode ser vinculada.
-    const targetNumbers = targetTokens.filter((t) => /^\d+$/.test(t) && t !== '1');
-    if (targetNumbers.some((n) => !rawTokens.includes(n))) continue;
-
     const targetScoringTokens = scoringTokens(item.name);
     if (targetScoringTokens.length === 0) continue;
 
-    const matchedCount = rawScoringTokens.filter((t) => tokenMatches(t, targetScoringTokens)).length;
-    const recall = matchedCount / rawScoringTokens.length;
-    // Palavras a mais no cadastro penalizam (0,25 x fração): marca/tamanho
-    // extra ("Moça", "395") custa pouco; palavra divergente no cupom já
-    // derruba o recall e, com o limiar 0,8, impede o vínculo errado.
-    const extraCount = targetScoringTokens.filter((t) => !tokenMatches(t, rawScoringTokens)).length;
-    const score = recall - 0.25 * (extraCount / targetScoringTokens.length);
+    // Checagem dura de números (ver regras acima).
+    const targetNumbers = classifyProductNumbers(item.name);
+    const numberBlocked = targetNumbers.some((tn) => {
+      if (tn.kind === 'bare') {
+        if (tn.value === 1) return false; // "1" sozinho é quantidade
+        return !rawNumbers.some((rn) => rn.value === tn.value);
+      }
+      const sameKind = rawNumbers.filter((rn) => rn.kind === tn.kind);
+      return sameKind.length > 0 && !sameKind.some((rn) => rn.value === tn.value);
+    });
+    if (numberBlocked) continue;
 
-    if (score >= 0.8 && (!bestMatch || score > bestMatch.score)) {
+    // Conflito de cor: os dois lados trazem cor e nenhuma coincide.
+    const targetColors = colorWords(item.name);
+    if (
+      rawColors.size > 0 && targetColors.size > 0 &&
+      ![...rawColors].some((c) => targetColors.has(c))
+    ) continue;
+
+    // Recall = cobertura dos tokens do cadastro.
+    const matchedCount = targetScoringTokens.filter((t) => tokenMatches(t, rawScoringTokens)).length;
+    const score = matchedCount / targetScoringTokens.length;
+
+    if (score >= 0.6 && (!bestMatch || score > bestMatch.score)) {
       bestMatch = { id: item.id, name: item.name, score };
     }
   }

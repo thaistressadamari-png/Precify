@@ -20,13 +20,13 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ isOpen, title, messa
         <div className="flex justify-center gap-4">
           <button
             onClick={onCancel}
-            className="bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-bold py-2 px-6 rounded-lg shadow-md transition-transform transform hover:scale-105"
+            className="min-h-11 text-sm bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-bold py-2 px-6 rounded-lg shadow-md transition-transform transform hover:scale-105"
           >
             Cancelar
           </button>
           <button
             onClick={onConfirm}
-            className="bg-brand-primary hover:bg-rose-700 text-white font-bold py-2 px-6 rounded-lg shadow-md transition-transform transform hover:scale-105"
+            className="min-h-11 text-sm bg-brand-primary hover:bg-rose-700 text-white font-bold py-2 px-6 rounded-lg shadow-md transition-transform transform hover:scale-105"
           >
             {confirmText || 'Confirmar Exclusão'}
           </button>

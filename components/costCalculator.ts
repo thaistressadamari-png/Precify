@@ -110,6 +110,10 @@ export const calculateCosts = (
     const safePackagingItems = packagingItems ?? [];
     const safeSettings = settings ?? ({} as AppSettings);
 
+    // Linhas em `un` que custam mas não entram no rendimento (massa/volume):
+    // o preço por kg/litro sai superestimado — só avisar, sem inventar peso.
+    let hasCostlyUnitLines = false;
+
     const ingredientsCost = allRecipeIngredients.reduce((total, recipeIng) => {
       if (!recipeIng) return total;
       const ingData = safeIngredients.find(i => i.id === recipeIng.ingredientId);
@@ -119,6 +123,9 @@ export const calculateCosts = (
           incompatibleItems.push({ name: ingData.name, reason: assessment.reason });
         }
         if (assessment.reason) pushWarning(assessment.reason);
+      }
+      if (recipeIng.unit === 'un' && assessment.cost > 0) {
+        hasCostlyUnitLines = true;
       }
       return total + assessment.cost;
     }, 0);
@@ -144,6 +151,14 @@ export const calculateCosts = (
     const operationalCosts = laborCost + energyCost + gasCost;
     const baseCost = ingredientsCost + packagingCost + operationalCosts;
 
+    // Itens em `un` custam mas não entram no rendimento em massa/volume:
+    // o preço por kg/litro fica superestimado. Não há peso por unidade no
+    // cadastro, então só o aviso (nunca inventar peso).
+    const yieldBaseUnit = getBaseUnit(recipe?.yieldUnit || 'g');
+    if (hasCostlyUnitLines && (yieldBaseUnit === 'g' || yieldBaseUnit === 'ml')) {
+        pushWarning('Itens em unidades não entram no rendimento — o preço por kg/litro pode estar superestimado.');
+    }
+
     // --- Default values for filling ---
     let totalCost = baseCost;
     let taxValue = 0;
@@ -168,6 +183,12 @@ export const calculateCosts = (
             pushWarning(
                 `Impostos (${(taxRate * 100).toLocaleString('pt-BR')}%) + custos variáveis (${(variableCostsRate * 100).toLocaleString('pt-BR')}%) somam 100% ou mais: não há preço de venda que cubra esses percentuais. O preço sugerido cobre apenas custo + lucro — revise os percentuais.`
             );
+        } else if (denominator < 0.1) {
+            // Imposto + variáveis perto de 100%: o preço explode (divisão por
+            // um denominador quase zero) — avisar antes de exibir o valor.
+            pushWarning(
+                'Imposto + custos variáveis muito altos — confira os percentuais, o preço pode estar distorcido.'
+            );
         }
 
         // Use the formula: Price = F * (1 + m_c) / (1 - t - v)
@@ -179,15 +200,25 @@ export const calculateCosts = (
             finalSalePrice = 0;
         }
 
-        // Calculate monetary values based on the final sale price
-        taxValue = finalSalePrice * taxRate;
-        variableCostsValue = finalSalePrice * variableCostsRate;
+        if (denominator <= 0) {
+            // Fallback: o preço cobre apenas custo + lucro — imposto e
+            // variáveis NÃO entram no custo exibido, senão o "Custo Total"
+            // ficaria maior que o preço de venda e o lucro, negativo.
+            taxValue = 0;
+            variableCostsValue = 0;
+            totalCost = baseCost;
+            profitValue = finalSalePrice - baseCost;
+        } else {
+            // Calculate monetary values based on the final sale price
+            taxValue = finalSalePrice * taxRate;
+            variableCostsValue = finalSalePrice * variableCostsRate;
 
-        // Profit is the remaining part after all costs are subtracted from the sale price
-        profitValue = finalSalePrice - baseCost - taxValue - variableCostsValue;
+            // Profit is the remaining part after all costs are subtracted from the sale price
+            profitValue = finalSalePrice - baseCost - taxValue - variableCostsValue;
 
-        // Total Cost for display is the sum of all costs (everything except profit)
-        totalCost = baseCost + taxValue + variableCostsValue;
+            // Total Cost for display is the sum of all costs (everything except profit)
+            totalCost = baseCost + taxValue + variableCostsValue;
+        }
 
         const yieldAmount = clampNonNegative(recipe?.yieldAmount);
         if (yieldAmount > 0) {
@@ -241,7 +272,8 @@ export const calculateCosts = (
 export const getPricePerBaseUnit = (price: number, amount: number, unit: Unit): { pricePerUnit: number, baseUnitLabel: string } => {
     const baseAmount = convertToBaseUnitAmount(amount, unit);
     const baseUnit = getBaseUnit(unit);
-    if (baseAmount === 0) return { pricePerUnit: 0, baseUnitLabel: unit };
+    // Quantidade 0 ou negativa não tem preço por unidade (nunca negativo).
+    if (baseAmount <= 0) return { pricePerUnit: 0, baseUnitLabel: unit };
 
     const pricePerBaseAmount = price / baseAmount;
 
@@ -253,4 +285,69 @@ export const getPricePerBaseUnit = (price: number, amount: number, unit: Unit): 
     }
 
     return { pricePerUnit: pricePerBaseAmount, baseUnitLabel: baseUnit };
+};
+
+/** IDs de recheios referenciados por uma receita/recheio (`filling-<id>`). */
+const referencedFillingIds = (recipe: Recipe): string[] => {
+  const ids: string[] = [];
+  for (const section of recipe.ingredientSections || []) {
+    for (const ri of section.ingredients || []) {
+      if (typeof ri.ingredientId === 'string' && ri.ingredientId.startsWith('filling-')) {
+        ids.push(ri.ingredientId.slice('filling-'.length));
+      }
+    }
+  }
+  return ids;
+};
+
+/**
+ * Monta o catálogo de ingredientes + sintéticos de recheio (R4, ALTO).
+ * Bottom-up: um recheio só é calculado depois que os sintéticos dos
+ * recheios que ele usa já existem — uma linha `filling-<id>` dentro de um
+ * recheio passa a custar o valor real em vez de R$ 0,00. Ciclos (recheio
+ * que referencia a si mesmo ou A↔B) nunca travam nem entram em loop: os
+ * recheios cíclicos são calculados por último com os sintéticos
+ * disponíveis, e a linha cíclica custa 0 com aviso de `calculateCosts`
+ * (ingrediente não encontrado no catálogo).
+ */
+export const buildIngredientsWithFillings = (
+  ingredients: Ingredient[],
+  fillings: Recipe[],
+  packaging: Packaging[],
+  settings: AppSettings
+): Ingredient[] => {
+  const fillingById = new Map(fillings.map((f) => [f.id, f]));
+  const computed = new Map<string, Ingredient>();
+  const toSynthetic = (filling: Recipe, catalog: Ingredient[]): Ingredient => {
+    const costs = calculateCosts(filling, catalog, packaging, settings, 'filling');
+    return {
+      id: `filling-${filling.id}`,
+      name: `${filling.name} (Recheio)`,
+      packagePrice: costs.totalCost,
+      packageAmount: costs.netYieldAmount,
+      unit: filling.yieldUnit as Unit,
+      history: [],
+    };
+  };
+  const remaining = new Set(fillings.map((f) => f.id));
+  let progress = true;
+  while (remaining.size > 0 && progress) {
+    progress = false;
+    for (const id of [...remaining]) {
+      const filling = fillingById.get(id)!;
+      const deps = referencedFillingIds(filling).filter((d) => fillingById.has(d));
+      if (deps.every((d) => computed.has(d))) {
+        computed.set(id, toSynthetic(filling, [...ingredients, ...computed.values()]));
+        remaining.delete(id);
+        progress = true;
+      }
+    }
+  }
+  // Restante = ciclo (ou auto-referência): calcula com o que já existe; a
+  // linha cíclica não está no catálogo e custa 0 com aviso.
+  for (const id of remaining) {
+    const filling = fillingById.get(id)!;
+    computed.set(id, toSynthetic(filling, [...ingredients, ...computed.values()]));
+  }
+  return [...ingredients, ...fillings.map((f) => computed.get(f.id)!)];
 };

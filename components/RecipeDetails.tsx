@@ -36,6 +36,8 @@ interface RecipeDetailsProps {
   onClose: () => void;
   type: 'recipe' | 'filling';
   onGeneratePurchaseOrder?: (recipe: Recipe) => void;
+  /** (R13, contrato G↔H) Devolve os NOMES das receitas que usam o item. Opcional: sem ela, o modal de exclusão não lista receitas. O pacote H passa `findRecipesUsing` em App.tsx. */
+  findRecipesUsing?: (itemId: string) => string[];
 }
 
 const PieChart: React.FC<{ data: { name: string; value: number; color: string }[] }> = ({ data }) => {
@@ -87,8 +89,22 @@ const PieChart: React.FC<{ data: { name: string; value: number; color: string }[
   );
 };
 
-export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredients, packagingItems, settings, onEdit, onDelete, onClose, type, onGeneratePurchaseOrder }) => {
+export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredients, packagingItems, settings, onEdit, onDelete, onClose, type, onGeneratePurchaseOrder, findRecipesUsing }) => {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  // (R3) Erro da geração de PDF em banner embutido (padrão Settings: estado
+  // local, sem alert() nativo), dispensável.
+  const [pdfError, setPdfError] = useState<string | null>(null);
+
+  // (R13) Receitas que usam este item (recheio), via prop do App. Defensivo:
+  // sem a prop, lista vazia. Excluir em uso continua permitido — só o aviso é novo.
+  const recipesUsingItem = useMemo(() => {
+    if (!findRecipesUsing) return [];
+    try {
+      return findRecipesUsing(recipe.id) ?? [];
+    } catch {
+      return [];
+    }
+  }, [findRecipesUsing, recipe.id]);
 
   const costBreakdown = useMemo(() => {
     return calculateCosts(recipe, ingredients, packagingItems, settings, type);
@@ -116,8 +132,9 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
   };
 
   const handleGeneratePdf = async () => {
+    setPdfError(null);
     if (typeof window.html2pdf !== 'function') {
-      alert("Erro: A biblioteca de geração de PDF não foi carregada. Tente recarregara página.");
+      setPdfError("Erro: A biblioteca de geração de PDF não foi carregada. Tente recarregar a página.");
       return;
     }
     
@@ -289,6 +306,12 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
   return (
     <>
     <div className="animate-fade-in space-y-8">
+      {pdfError && (
+        <div role="alert" className="bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-xl p-3 flex items-start justify-between gap-3 text-sm text-red-600 dark:text-red-300">
+          <span>{pdfError}</span>
+          <button type="button" onClick={() => setPdfError(null)} aria-label="Fechar aviso de erro" className="flex-shrink-0 min-h-11 min-w-11 flex items-center justify-center rounded-lg hover:bg-red-100 dark:hover:bg-red-900/50 font-bold">×</button>
+        </div>
+      )}
       <div className="flex justify-between items-center flex-wrap gap-4">
         <div>
             <div className="flex items-center gap-2 mb-1">
@@ -386,7 +409,8 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
       
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-8 items-start">
         <div className="lg:col-span-3 bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
-            <h2 className="font-display text-2xl text-brand-text dark:text-rose-100 mb-4">Análise de Custos</h2>
+            <h2 className="font-display text-2xl text-brand-text dark:text-rose-100 mb-1">Análise de Custos</h2>
+            <p className="text-xs text-brand-light-text dark:text-gray-400 mb-4">Os percentuais (%) são calculados sobre o preço de venda.</p>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-8 items-center">
               <div>
                 <PieChart data={chartData} />
@@ -547,7 +571,7 @@ export const RecipeDetails: React.FC<RecipeDetailsProps> = ({ recipe, ingredient
     <ConfirmModal
         isOpen={showDeleteConfirm}
         title="Confirmar Exclusão"
-        message={`Tem certeza que deseja excluir "${recipe.name}"? Esta ação não pode ser desfeita.`}
+        message={`Tem certeza que deseja excluir "${recipe.name}"? Esta ação não pode ser desfeita.${recipesUsingItem.length > 0 ? ` Atenção: usado nas receitas: ${recipesUsingItem.join(', ')}. Excluir pode deixar o custo dessas receitas incorreto.` : ''}`}
         onConfirm={confirmDelete}
         onCancel={() => setShowDeleteConfirm(false)}
     />

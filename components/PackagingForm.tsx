@@ -7,7 +7,18 @@ interface PackagingFormProps {
     onSave: (packaging: Packaging) => void;
     onCancel: () => void;
     packagingToEdit?: Packaging | null;
+    /**
+     * (R5, contrato G↔H) Nomes das embalagens já cadastradas. Quando presente,
+     * o formulário rejeita um nome normalizado duplicado com erro embutido.
+     * O pacote H passa `packaging.map(p => p.name)` em App.tsx. O nome do
+     * item em edição não conta como duplicado.
+     */
+    existingNames?: string[];
 }
+
+/** Normaliza nome para comparar duplicados: minúsculas, sem acento, sem espaços nas pontas. */
+export const normalizePackagingName = (name: string): string =>
+  name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 
 const emptyPackagingData: Omit<Packaging, 'id'> = {
   name: '',
@@ -16,8 +27,11 @@ const emptyPackagingData: Omit<Packaging, 'id'> = {
   unit: 'un'
 };
 
-export const PackagingForm: React.FC<PackagingFormProps> = ({ onSave, onCancel, packagingToEdit }) => {
+export const PackagingForm: React.FC<PackagingFormProps> = ({ onSave, onCancel, packagingToEdit, existingNames }) => {
     const [packaging, setPackaging] = useState(emptyPackagingData);
+    // (R3) Erro de validação em banner embutido (padrão Settings: estado local,
+    // sem alert() nativo), dispensável.
+    const [formError, setFormError] = useState<string | null>(null);
     
     useEffect(() => {
         if (packagingToEdit) {
@@ -34,6 +48,7 @@ export const PackagingForm: React.FC<PackagingFormProps> = ({ onSave, onCancel, 
 
     const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
         const { name, value } = e.target;
+        setFormError(null);
         const isNumber = ['price', 'amount'].includes(name);
         setPackaging(prev => ({ ...prev, [name]: isNumber ? safeParseFloat(value) : value }));
     };
@@ -43,7 +58,19 @@ export const PackagingForm: React.FC<PackagingFormProps> = ({ onSave, onCancel, 
         // Nome só com espaços é rejeitado (trim) e salvo sem espaços nas pontas (mesmo padrão do L3 no IngredientForm).
         const trimmedName = packaging.name.trim();
         if (!trimmedName || packaging.price <= 0 || packaging.amount <= 0) {
-            alert("Por favor, preencha nome, preço e quantidade corretamente.");
+            setFormError("Por favor, preencha nome, preço e quantidade corretamente.");
+            return;
+        }
+
+        // (R5) Nome normalizado duplicado é rejeitado (o nome do item em
+        // edição não conta — renomear para o próprio nome é permitido).
+        const normalizedName = normalizePackagingName(trimmedName);
+        const editedName = packagingToEdit ? normalizePackagingName(packagingToEdit.name) : null;
+        const isDuplicate = (existingNames ?? []).some(
+            (n) => normalizePackagingName(n) === normalizedName && normalizePackagingName(n) !== editedName,
+        );
+        if (isDuplicate) {
+            setFormError(`Já existe uma embalagem com o nome "${trimmedName}". Escolha outro nome.`);
             return;
         }
 
@@ -74,6 +101,12 @@ export const PackagingForm: React.FC<PackagingFormProps> = ({ onSave, onCancel, 
                 </div>
 
                 <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
+                    {formError && (
+                      <div role="alert" className="bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-xl p-3 mb-6 flex items-start justify-between gap-3 text-sm text-red-600 dark:text-red-300">
+                        <span>{formError}</span>
+                        <button type="button" onClick={() => setFormError(null)} aria-label="Fechar aviso de erro" className="flex-shrink-0 min-h-11 min-w-11 flex items-center justify-center rounded-lg hover:bg-red-100 dark:hover:bg-red-900/50 font-bold">×</button>
+                      </div>
+                    )}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
                          <div className="lg:col-span-2">
                             <label htmlFor="name" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Nome da Embalagem</label>
@@ -81,7 +114,7 @@ export const PackagingForm: React.FC<PackagingFormProps> = ({ onSave, onCancel, 
                         </div>
                         <div>
                             <label htmlFor="price" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Preço (R$)</label>
-                            <input type="number" name="price" id="price" value={packaging.price || ''} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" placeholder="25,00" step="0.01" min="0" required />
+                            <input type="text" inputMode="decimal" name="price" id="price" value={packaging.price || ''} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" placeholder="25,00" required />
                         </div>
                         <div className="flex items-end gap-2">
                             <div className="flex-grow">

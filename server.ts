@@ -7,12 +7,15 @@ import { GoogleGenAI, Type } from '@google/genai';
 import {
   AKAMAI_BLOCK_WARNING,
   CAPTCHA_WARNING,
+  EMPTY_HASH_ERROR,
   GENERIC_EMPTY_WARNING,
   SEFAZ_FETCH_TIMEOUT_MS,
   cleanSefazHtml,
   detectSefazBlock,
+  hasEmptySefazHash,
   isAllowedSefazUrl,
-  parseNfceHtml
+  parseNfceHtml,
+  validateGeminiNfceResult
 } from './api/fetch-nfce-url';
 
 // Lazy load Gemini AI instance
@@ -63,6 +66,13 @@ async function startServer() {
       if (!url || typeof url !== 'string' || !isAllowedSefazUrl(url)) {
         console.warn('⚠️ [SEFAZ API] URL inválida rejeitada:', url);
         return res.status(400).json({ error: 'URL do cupom fiscal inválida. Só são aceitas consultas do portal nfce.fazenda.sp.gov.br.' });
+      }
+
+      // Rodada 3, BAIXO: URL com hash vazio — a SEFAZ rejeita; sem fetch
+      // nem chamada ao Gemini.
+      if (hasEmptySefazHash(url)) {
+        console.warn('⚠️ [SEFAZ API] URL com hash vazio rejeitada:', url);
+        return res.status(400).json({ error: EMPTY_HASH_ERROR });
       }
 
       console.log('🌐 [SEFAZ API] Fazendo requisição HTTP para o portal da SEFAZ...');
@@ -170,7 +180,6 @@ ${cleanText}`;
                 nfcNumber: { type: Type.STRING },
                 series: { type: Type.STRING },
                 totalAmount: { type: Type.NUMBER },
-                paymentMethod: { type: Type.STRING },
                 items: {
                   type: Type.ARRAY,
                   items: {
@@ -197,15 +206,19 @@ ${cleanText}`;
 
         if (aiResponse.text) {
           const parsedJson = JSON.parse(aiResponse.text);
-          console.log(`✅ [SEFAZ API] Sucesso via Gemini AI! ${parsedJson.items?.length || 0} itens extraídos.`);
-          if (parsedJson.items && parsedJson.items.length > 0) {
+          // Rodada 3, R7 (MÉDIO): validar antes de devolver — JSON inválido
+          // ou com pagamento inventado é descartado, não devolvido.
+          const validated = validateGeminiNfceResult(parsedJson);
+          if (validated) {
+            console.log(`✅ [SEFAZ API] Sucesso via Gemini AI! ${validated.items.length} itens extraídos.`);
             return res.json({
-              ...parsedJson,
-              accessKey: parsedJson.accessKey || accessKey,
-              cnpj: parsedJson.cnpj || cnpj,
-              supplier: parsedJson.supplier || supplier
+              ...validated,
+              accessKey: validated.accessKey || accessKey,
+              cnpj: validated.cnpj || cnpj,
+              supplier: validated.supplier || supplier
             });
           }
+          console.warn('⚠️ [SEFAZ API] Resposta do Gemini inválida — descartada; devolvendo lista vazia com aviso.');
         }
       } catch (aiErr) {
         console.warn('⚠️ [SEFAZ API] Falha na chamada Gemini AI:', aiErr);

@@ -10,7 +10,7 @@ import { SearchIcon } from './icons/SearchIcon';
 import { CameraIcon } from './icons/CameraIcon';
 import { ArrowUpTrayIcon } from './icons/ArrowUpTrayIcon';
 import { formatCurrency, safeParseFloat } from './utils';
-import { findBestMatch, guessPackageSpecs, parseReceiptImageWithGemini, parseNfceTextContent, compressImageForOcr } from '../services/receiptScanner';
+import { findBestMatch, guessPackageSpecs, parseReceiptImageWithGemini, parseNfceTextContent, compressImageForOcr, parseNfceQrCode, validateAccessKeyMod11 } from '../services/receiptScanner';
 import { findDuplicateReceipt } from '../services/duplicateReceipts';
 
 // Data de hoje no fuso horário local (L30) — mesmo padrão de
@@ -92,16 +92,78 @@ export const resolveEquipmentImport = (
   };
 };
 
+// Normalização de nomes para o vínculo de EQUIPAMENTO (rodada 3, R8/F8):
+// minúsculas, sem acento, espaços/pontuação colapsados e "20 cm" → "20cm",
+// para que "Batedeira Planetária 20 Cm" vincule "batedeira planetaria 20cm".
+// Exportada para teste unitário.
+export const normalizeEquipmentName = (name: string): string =>
+  (name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/(\d)\s+(cm|mm|m|kg|g|l|ml|un|w)\b/g, '$1$2')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+// Campos derivados da chave de acesso de 44 dígitos (rodada 3, R8/F11):
+// valida o DV (mod-11) e devolve número, série e CNPJ formatado, com a
+// mesma decomposição de parseNfceQrCode. Retorna null quando a chave não
+// tem 44 dígitos com DV válido. Exportada para teste unitário.
+export const deriveAccessKeyFields = (
+  accessKey: string
+): { nfcNumber: string; series: string; cnpj: string } | null => {
+  const clean = (accessKey || '').replace(/[\s.-]/g, '');
+  if (!validateAccessKeyMod11(clean)) return null;
+  const parsed = parseNfceQrCode(clean);
+  if (!parsed.nfcNumber && !parsed.series && !parsed.cnpj) return null;
+  return {
+    nfcNumber: parsed.nfcNumber || '',
+    series: parsed.series || '',
+    cnpj: parsed.cnpj || ''
+  };
+};
+
+// Total da linha fiscal após editar quantidade ou preço unitário (F5):
+// qty × unit quando o unitário é conhecido; com unitário 0 (ou quantidade
+// 0) o total atual é preservado, e um total explícito passado junto vence.
+// Para equipamento, o total pago acompanha a linha (packagePrice = total);
+// equipamento NOVO ainda sincroniza a quantidade do cadastro com a
+// quantidade comprada. Exportada para teste unitário.
+export const applyFiscalLineEdits = (
+  updated: { category?: string; linkType?: string; quantity?: number; unitPrice?: number },
+  updates: { quantity?: number; unitPrice?: number; totalPrice?: number }
+): { totalPrice?: number; packagePrice?: number; packageAmount?: number } => {
+  if (updates.quantity === undefined && updates.unitPrice === undefined) return {};
+  if (updates.totalPrice !== undefined) return {};
+  const quantity = updated.quantity || 0;
+  const unitPrice = updated.unitPrice || 0;
+  if (quantity <= 0 || unitPrice <= 0) return {};
+  // Arredondar para centavos: 3 × 3,79 não pode virar 11,370000000000001.
+  const totalPrice = Math.round(quantity * unitPrice * 100) / 100;
+  const out: { totalPrice?: number; packagePrice?: number; packageAmount?: number } = { totalPrice };
+  if (updated.category === 'equipment') {
+    out.packagePrice = totalPrice;
+    if (updated.linkType === 'new') out.packageAmount = quantity;
+  }
+  return out;
+};
+
 // Primeiro item NOVO sem preço no cartão (rodada 2, baixo): itens novos
 // (incl. manuais) não podem ser salvos com preço R$ 0,00. Equipamento é
-// exceção — R$ 0 é brinde (L28). Exportada para teste unitário.
+// exceção — R$ 0 é brinde (L28). Rodada 3 (R8/F6): a trava vale também para
+// item MANUAL vinculado (id "manual-...") com preço R$ 0,00 — sem preço não
+// há como registrar a compra vinculada. Exportada para teste unitário.
 export const findNewItemWithoutPrice = (
   items: InvoicePurchaseItem[]
 ): InvoicePurchaseItem | undefined =>
   items
     .filter((i) => i.category !== 'ignore')
     .find(
-      (i) => i.linkType === 'new' && i.category !== 'equipment' && !(Number(i.packagePrice) > 0)
+      (i) =>
+        i.category !== 'equipment' &&
+        !(Number(i.packagePrice) > 0) &&
+        (i.linkType === 'new' || (i.id || '').startsWith('manual-'))
     );
 
 // Quantidade padrão do pacote ao trocar de categoria sem vínculo na nova
@@ -297,7 +359,7 @@ const LinkItemCombobox: React.FC<LinkItemComboboxProps> = ({
             if (!isOpen) setIsOpen(true);
           }}
           placeholder="Pesquisar produto pelo nome..."
-          className="w-full h-8 pl-8 pr-7 text-xs bg-white dark:bg-gray-700 border border-blue-300 dark:border-blue-600 rounded-lg font-medium text-blue-950 dark:text-blue-100 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none truncate shadow-xs cursor-pointer"
+          className="w-full min-h-11 pl-8 pr-12 text-base bg-white dark:bg-gray-700 border border-blue-300 dark:border-blue-600 rounded-lg font-medium text-blue-950 dark:text-blue-100 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none truncate shadow-xs cursor-pointer"
         />
         {item.existingTargetId ? (
           <button
@@ -308,7 +370,7 @@ const LinkItemCombobox: React.FC<LinkItemComboboxProps> = ({
               setIsOpen(!isOpen);
             }}
             title="Escolher outro produto"
-            className="absolute right-2 p-0.5 text-blue-500 hover:text-blue-700 dark:hover:text-blue-300 rounded cursor-pointer"
+            className="absolute right-1 min-h-11 min-w-11 p-1 text-blue-500 hover:text-blue-700 dark:hover:text-blue-300 rounded cursor-pointer flex items-center justify-center"
           >
             <CheckCircleIcon className="w-4 h-4 text-emerald-600" />
           </button>
@@ -334,17 +396,38 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
   existingReceipts,
   onConfirm
 }) => {
-  const [supplier, setSupplier] = useState<string>(initialReceipt.supplier || 'Supermercado / Loja');
+  const [supplier, setSupplier] = useState<string>(initialReceipt.supplier || 'Supermercado');
   const [date, setDate] = useState<string>(initialReceipt.date || getTodaysDateString());
+  // F11: se a nota trouxe só a chave (sem número/série/CNPJ), derivar os
+  // campos da própria chave quando o DV for válido.
+  const initialKeyFields = deriveAccessKeyFields(initialReceipt.accessKey || '');
   const [accessKey, setAccessKey] = useState<string>(initialReceipt.accessKey || '');
-  const [cnpj, setCnpj] = useState<string>(initialReceipt.cnpj || '');
+  const [cnpj, setCnpj] = useState<string>(initialReceipt.cnpj || initialKeyFields?.cnpj || '');
   const [notes, setNotes] = useState<string>(initialReceipt.notes || '');
   // M5: número/série/forma de pagamento também são estado do modal, para
   // que um reprocessamento dentro da revisão consiga resetá-los junto com
   // a chave (antes vinham sempre de initialReceipt e ficavam presos).
-  const [nfcNumber, setNfcNumber] = useState<string>(initialReceipt.nfcNumber || '');
-  const [series, setSeries] = useState<string>(initialReceipt.series || '');
+  const [nfcNumber, setNfcNumber] = useState<string>(initialReceipt.nfcNumber || initialKeyFields?.nfcNumber || '');
+  const [series, setSeries] = useState<string>(initialReceipt.series || initialKeyFields?.series || '');
   const [paymentMethod, setPaymentMethod] = useState<string>(initialReceipt.paymentMethod || '');
+
+  // F11: ao digitar a chave de acesso, 44 dígitos com DV válido (mod-11)
+  // derivam número, série e CNPJ da própria chave. DV inválido só avisa
+  // (ver accessKeyDvInvalid) e não bloqueia a confirmação.
+  const handleAccessKeyChange = (value: string) => {
+    setAccessKey(value);
+    const clean = value.replace(/[\s.-]/g, '');
+    if (clean.length === 44) {
+      const fields = deriveAccessKeyFields(value);
+      if (fields) {
+        if (fields.nfcNumber) setNfcNumber(fields.nfcNumber);
+        if (fields.series) setSeries(fields.series);
+        if (fields.cnpj) setCnpj(fields.cnpj);
+      }
+    }
+  };
+  const accessKeyDigits = (accessKey || '').replace(/\D/g, '');
+  const accessKeyDvInvalid = accessKeyDigits.length === 44 && !validateAccessKeyMod11(accessKey);
 
   // Lock body scroll when modal is active
   useEffect(() => {
@@ -368,8 +451,11 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
     let matchedAmount: number | undefined;
 
     if (category === 'equipment') {
+      // F8: vínculo por nome normalizado (acento, caixa, espaço e "20 cm"
+      // vs "20cm") em vez de igualdade exata. findBestMatch não aceita a
+      // categoria equipamento — só a normalização aqui.
       const equipMatch = existingEquipment.find(
-        (e) => e.name.toLowerCase().trim() === item.rawName.toLowerCase().trim()
+        (e) => normalizeEquipmentName(e.name) === normalizeEquipmentName(item.rawName)
       );
       if (equipMatch) {
         isLinkExisting = true;
@@ -505,6 +591,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isProcessingOcr, setIsProcessingOcr] = useState(false);
   const [ocrError, setOcrError] = useState('');
+  const [confirmError, setConfirmError] = useState('');
   const [showPasteModal, setShowPasteModal] = useState(false);
   const [pastedText, setPastedText] = useState('');
 
@@ -623,8 +710,9 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
               updated.packageAmount = defaultPackageAmountForCategory('packaging', updated);
             }
           } else if (updated.category === 'equipment') {
+            // F8: idem — nome normalizado, não igualdade exata.
             const equipMatch = existingEquipment.find(
-              (e) => e.name.toLowerCase().trim() === updated.rawName.toLowerCase().trim()
+              (e) => normalizeEquipmentName(e.name) === normalizeEquipmentName(updated.rawName)
             );
             if (equipMatch) {
               updated.linkType = 'existing';
@@ -717,6 +805,10 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
           }
         }
 
+        // F5: quantidade / preço unitário da linha fiscal editáveis — o
+        // total da linha é qty × unit (ver applyFiscalLineEdits).
+        Object.assign(updated, applyFiscalLineEdits(updated, updates));
+
         return updated;
       })
     );
@@ -748,6 +840,12 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
     .filter((i) => i.category !== 'ignore')
     .reduce((sum, item) => sum + (item.totalPrice > 0 ? item.totalPrice : item.packagePrice), 0);
 
+  // A4 (contrato C↔D): o total da SEFAZ chega em initialReceipt.totalAmount
+  // (o pacote D preserva parsed.totalAmount); exibir para comparação quando
+  // difere da soma dos itens. O total SALVO continua sendo a soma dos itens.
+  const sefazTotal = Number(initialReceipt.totalAmount) || 0;
+  const showSefazTotal = sefazTotal > 0 && Math.abs(sefazTotal - calculateTotalReceipt) > 0.005;
+
   const newIngredientsCount = items.filter((i) => i.category === 'ingredient' && i.linkType === 'new').length;
   const linkedIngredientsCount = items.filter((i) => i.category === 'ingredient' && i.linkType === 'existing').length;
   const newPackagingCount = items.filter((i) => i.category === 'packaging' && i.linkType === 'new').length;
@@ -756,10 +854,11 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
   const linkedEquipmentCount = items.filter((i) => i.category === 'equipment' && i.linkType === 'existing').length;
 
   const handleConfirmAll = () => {
+    setConfirmError('');
     const validItems = items.filter((i) => i.category !== 'ignore');
 
     if (validItems.length === 0) {
-      alert('Nenhum item válido para importar.');
+      setConfirmError('Nenhum item válido para importar.');
       return;
     }
 
@@ -771,20 +870,21 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
       (i) => i.linkType === 'existing' && !i.existingTargetId
     );
     if (unlinkedItem) {
-      alert(
+      setConfirmError(
         `Escolha o produto existente para vincular em "${unlinkedItem.targetName || unlinkedItem.rawName}" (campo "Vincular Existente") ou mude a ação para "Novo".`
       );
       return;
     }
 
-    // Rodada 2 (baixo): item novo (incl. manual) não pode ser salvo com
-    // preço R$ 0,00 — sem preço não há como precificar o cadastro. A
-    // usuária preenche no cartão ("Preço por embalagem") e confirma de
-    // novo. Equipamento aceita R$ 0 (brinde, L28).
+    // Rodada 2 (baixo) + rodada 3 (F6): item novo (incl. manual) e item
+    // manual vinculado não podem ser salvos com preço R$ 0,00 — sem preço
+    // não há como precificar o cadastro. A usuária preenche no cartão
+    // ("Preço por embalagem") e confirma de novo. Equipamento aceita R$ 0
+    // (brinde, L28).
     const zeroPriceItem = findNewItemWithoutPrice(validItems);
     if (zeroPriceItem) {
-      alert(
-        `Informe o preço de "${zeroPriceItem.targetName || zeroPriceItem.rawName}" no cartão do item (campo "Preço por embalagem") antes de confirmar — itens novos não podem ser salvos com preço R$ 0,00.`
+      setConfirmError(
+        `Informe o preço de "${zeroPriceItem.targetName || zeroPriceItem.rawName}" no cartão do item (campo "Preço por embalagem") antes de confirmar — itens novos ou adicionados manualmente não podem ser salvos com preço R$ 0,00.`
       );
       return;
     }
@@ -931,7 +1031,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
       nfcNumber: nfcNumber || '',
       series: series || '',
       totalAmount: calculateTotalReceipt,
-      paymentMethod: paymentMethod || 'Cupom Fiscal',
+      paymentMethod: paymentMethod || 'Não informado',
       items: validItems.map((it) => ({
         id: it.id,
         rawName: it.rawName || '',
@@ -989,7 +1089,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 text-brand-light-text hover:text-brand-text dark:hover:text-rose-100 rounded-lg hover:bg-rose-50 dark:hover:bg-gray-700 transition flex-shrink-0"
+            className="min-h-11 min-w-11 p-2 text-brand-light-text hover:text-brand-text dark:hover:text-rose-100 rounded-lg hover:bg-rose-50 dark:hover:bg-gray-700 transition flex-shrink-0 flex items-center justify-center"
             title="Fechar"
           >
             <XMarkIcon className="w-5 h-5" />
@@ -1000,7 +1100,19 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
             SCROLLABLE CONTENT (Metadados + Cards dos Itens + Botão Adicionar Item)
            ========================================================================= */}
         <div className="flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-3.5 space-y-3 bg-rose-50/50 dark:bg-gray-900/90">
-          
+
+          {/* R6/B1: aviso do parser (ex.: chave com DV inválido, dois cupons
+              no texto) — exibido na revisão mesmo quando há itens. Com 0
+              itens o aviso aparece no banner abaixo, para não duplicar. */}
+          {initialReceipt.warning && items.length > 0 && (
+            <div
+              role="alert"
+              className="p-3 bg-amber-50 dark:bg-amber-950/40 border-2 border-amber-400 dark:border-amber-600 rounded-xl text-xs text-amber-800 dark:text-amber-300 font-medium"
+            >
+              ⚠️ {initialReceipt.warning}
+            </div>
+          )}
+
           {/* Top Metadata Fields (Fornecedor, Data, CNPJ, Total) */}
           <div className="bg-white dark:bg-gray-800 border border-rose-100 dark:border-gray-700 rounded-xl p-2.5 grid grid-cols-2 sm:grid-cols-4 gap-2 shadow-xs">
             {/* Fornecedor */}
@@ -1012,8 +1124,8 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                 type="text"
                 value={supplier}
                 onChange={(e) => setSupplier(e.target.value)}
-                className="bg-transparent text-xs font-semibold text-brand-text dark:text-gray-100 outline-none w-full truncate h-5 placeholder:text-gray-400"
-                placeholder="Supermercado / Loja..."
+                className="bg-transparent text-base font-semibold text-brand-text dark:text-gray-100 outline-none w-full truncate min-h-11 placeholder:text-gray-400"
+                placeholder="Supermercado..."
               />
             </div>
 
@@ -1026,7 +1138,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                 type="date"
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
-                className="bg-transparent text-xs font-semibold text-brand-text dark:text-gray-100 outline-none w-full h-5"
+                className="bg-transparent text-base font-semibold text-brand-text dark:text-gray-100 outline-none w-full min-h-11"
               />
             </div>
 
@@ -1039,7 +1151,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                 type="text"
                 value={cnpj}
                 onChange={(e) => setCnpj(e.target.value)}
-                className="bg-transparent text-xs font-mono font-medium text-brand-text dark:text-gray-100 outline-none w-full truncate h-5 placeholder:text-gray-400"
+                className="bg-transparent text-base font-mono font-medium text-brand-text dark:text-gray-100 outline-none w-full truncate min-h-11 placeholder:text-gray-400"
                 placeholder="00.000.000/0000-00"
               />
             </div>
@@ -1049,11 +1161,89 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
               <span className="block text-[9px] uppercase font-bold text-brand-primary dark:text-rose-300 leading-tight">
                 Total do Cupom
               </span>
-              <span className="text-xs sm:text-sm font-bold text-brand-primary dark:text-rose-300 truncate h-5 flex items-center">
+              <span className="text-base font-bold text-brand-primary dark:text-rose-300 truncate min-h-11 flex items-center">
                 {formatCurrency(calculateTotalReceipt)}
               </span>
             </div>
           </div>
+
+          {/* F11: chave de acesso, número, série e pagamento editáveis. Com
+              44 dígitos e DV válido, número/série/CNPJ são derivados da
+              própria chave; DV inválido só avisa, sem bloquear. */}
+          <div className="bg-white dark:bg-gray-800 border border-rose-100 dark:border-gray-700 rounded-xl p-2.5 grid grid-cols-2 sm:grid-cols-5 gap-2 shadow-xs">
+            {/* Chave de Acesso */}
+            <div className="col-span-2 bg-rose-50/40 dark:bg-gray-750 border border-rose-100/80 dark:border-gray-600 rounded-lg px-2 py-1 flex flex-col justify-center">
+              <span className="block text-[9px] uppercase font-bold text-brand-light-text dark:text-gray-400 leading-tight">
+                Chave de Acesso
+              </span>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={accessKey}
+                onChange={(e) => handleAccessKeyChange(e.target.value)}
+                className="bg-transparent text-base font-mono font-medium text-brand-text dark:text-gray-100 outline-none w-full truncate min-h-11 placeholder:text-gray-400"
+                placeholder="44 dígitos da chave..."
+              />
+              {accessKeyDvInvalid && (
+                <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 leading-tight pb-1">
+                  ⚠️ Dígito verificador inválido — confira a chave no cupom. A confirmação não é bloqueada.
+                </span>
+              )}
+            </div>
+
+            {/* Número da NFC-e */}
+            <div className="bg-rose-50/40 dark:bg-gray-750 border border-rose-100/80 dark:border-gray-600 rounded-lg px-2 py-1 flex flex-col justify-center">
+              <span className="block text-[9px] uppercase font-bold text-brand-light-text dark:text-gray-400 leading-tight">
+                Nº NFC-e
+              </span>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={nfcNumber}
+                onChange={(e) => setNfcNumber(e.target.value)}
+                className="bg-transparent text-base font-mono font-medium text-brand-text dark:text-gray-100 outline-none w-full truncate min-h-11 placeholder:text-gray-400"
+                placeholder="Nº"
+              />
+            </div>
+
+            {/* Série */}
+            <div className="bg-rose-50/40 dark:bg-gray-750 border border-rose-100/80 dark:border-gray-600 rounded-lg px-2 py-1 flex flex-col justify-center">
+              <span className="block text-[9px] uppercase font-bold text-brand-light-text dark:text-gray-400 leading-tight">
+                Série
+              </span>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={series}
+                onChange={(e) => setSeries(e.target.value)}
+                className="bg-transparent text-base font-mono font-medium text-brand-text dark:text-gray-100 outline-none w-full truncate min-h-11 placeholder:text-gray-400"
+                placeholder="Série"
+              />
+            </div>
+
+            {/* Pagamento */}
+            <div className="bg-rose-50/40 dark:bg-gray-750 border border-rose-100/80 dark:border-gray-600 rounded-lg px-2 py-1 flex flex-col justify-center">
+              <span className="block text-[9px] uppercase font-bold text-brand-light-text dark:text-gray-400 leading-tight">
+                Pagamento
+              </span>
+              <input
+                type="text"
+                value={paymentMethod}
+                onChange={(e) => setPaymentMethod(e.target.value)}
+                className="bg-transparent text-base font-semibold text-brand-text dark:text-gray-100 outline-none w-full truncate min-h-11 placeholder:text-gray-400"
+                placeholder="Ex.: PIX, Cartão..."
+              />
+            </div>
+          </div>
+
+          {/* A4: total da SEFAZ para comparação — só quando difere da soma
+              dos itens. O total salvo continua sendo a soma dos itens. */}
+          {showSefazTotal && (
+            <div className="px-3 py-2 bg-white dark:bg-gray-800 border border-rose-100 dark:border-gray-700 rounded-xl text-xs text-brand-text dark:text-gray-200 shadow-xs">
+              Total na SEFAZ: <strong className="text-brand-primary dark:text-rose-300">{formatCurrency(sefazTotal)}</strong>
+              {' '}(soma dos itens: {formatCurrency(calculateTotalReceipt)})
+            </div>
+          )}
 
           {/* H2: aviso de possível duplicata — ANTES da confirmação. Não
               bloqueia aqui (o bloqueio final é no handleConfirmReview do
@@ -1123,7 +1313,11 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                     Nenhum produto importado automaticamente da SEFAZ
                   </h4>
                   <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 mt-1 leading-relaxed">
-                    A SEFAZ do estado (como a de SP) exige verificação de CAPTCHA no site para liberar os itens quando pesquisado apenas pela chave digitada.
+                    {initialReceipt.warning
+                      ? initialReceipt.warning
+                      : initialReceipt.isCaptchaRequired
+                      ? 'A SEFAZ do estado (como a de SP) exige verificação de CAPTCHA no site para liberar os itens quando pesquisado apenas pela chave digitada.'
+                      : 'A consulta à SEFAZ não retornou os itens — o site pode ter bloqueado a consulta automática. Confira os dados do cupom e carregue os produtos por foto, texto ou digitação.'}
                   </p>
                   <p className="text-[11px] font-semibold text-amber-900 dark:text-amber-100 mt-1">
                     Como você deseja carregar os produtos deste cupom?
@@ -1133,7 +1327,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      className="py-2 px-3.5 bg-brand-primary hover:bg-rose-600 text-white text-xs font-bold rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                      className="min-h-11 px-3.5 bg-brand-primary hover:bg-rose-600 text-white text-sm font-bold rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
                     >
                       <CameraIcon className="w-4 h-4" />
                       📸 Ler Foto / Print do Cupom (IA)
@@ -1142,7 +1336,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowPasteModal(true)}
-                      className="py-2 px-3.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                      className="min-h-11 px-3.5 bg-amber-600 hover:bg-amber-700 text-white text-sm font-bold rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
                     >
                       <ArrowUpTrayIcon className="w-4 h-4" />
                       📋 Colar Texto da SEFAZ
@@ -1151,7 +1345,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                     <button
                       type="button"
                       onClick={handleAddNewManualItem}
-                      className="py-2 px-3.5 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 text-xs font-bold rounded-xl shadow-xs transition flex items-center gap-1.5"
+                      className="min-h-11 px-3.5 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 text-sm font-bold rounded-xl shadow-xs transition flex items-center gap-1.5"
                     >
                       + Digitar Manualmente
                     </button>
@@ -1172,7 +1366,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowPasteModal(false)}
-                    className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-lg"
+                    className="min-h-11 min-w-11 p-2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-lg flex items-center justify-center"
                   >
                     <XMarkIcon className="w-5 h-5" />
                   </button>
@@ -1185,20 +1379,20 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                   value={pastedText}
                   onChange={(e) => setPastedText(e.target.value)}
                   placeholder="Cole aqui o texto copiado da página da SEFAZ..."
-                  className="w-full p-3 text-xs bg-gray-50 dark:bg-gray-900 border border-gray-300 dark:border-gray-700 rounded-xl focus:ring-2 focus:ring-brand-primary outline-none font-mono text-gray-800 dark:text-gray-200"
+                  className="w-full p-3 text-base bg-gray-50 dark:bg-gray-900 border border-gray-300 dark:border-gray-700 rounded-xl focus:ring-2 focus:ring-brand-primary outline-none font-mono text-gray-800 dark:text-gray-200"
                 />
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
                     onClick={() => setShowPasteModal(false)}
-                    className="px-3 py-2 text-xs font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-xl"
+                    className="px-3 min-h-11 text-sm font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-xl"
                   >
                     Cancelar
                   </button>
                   <button
                     type="button"
                     onClick={handleProcessPastedText}
-                    className="px-4 py-2 text-xs font-bold bg-brand-primary hover:bg-rose-600 text-white rounded-xl shadow-xs"
+                    className="px-4 min-h-11 text-sm font-bold bg-brand-primary hover:bg-rose-600 text-white rounded-xl shadow-xs"
                   >
                     Extrair Produtos do Texto
                   </button>
@@ -1254,31 +1448,47 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                   <button
                     type="button"
                     onClick={() => handleRemoveItem(item.id)}
-                    className="p-1 text-gray-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-md transition flex-shrink-0"
+                    className="min-h-11 min-w-11 p-2 text-gray-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-md transition flex-shrink-0 flex items-center justify-center"
                     title="Excluir item deste cupom"
                   >
                     <TrashIcon className="w-4 h-4" />
                   </button>
                 </div>
 
-                {/* Linha 2: Especificações Fiscais do Cupom (Qtde, UN, Vl. Unitário, Vl. Total) */}
+                {/* Linha 2: Especificações Fiscais do Cupom (Qtde, UN, Vl. Unitário, Vl. Total) — F5: quantidade e preço unitário são editáveis; o total da linha é qty × unit. */}
                 <div className="px-3 py-1.5 bg-rose-50/30 dark:bg-gray-800/80 border-b border-rose-100/70 dark:border-gray-700/70 flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 text-xs">
                   <div className="flex flex-wrap items-center gap-1.5 sm:gap-2.5 text-brand-light-text dark:text-gray-300">
-                    <span className="inline-flex items-center gap-1 bg-white dark:bg-gray-700 px-2 py-0.5 rounded-md border border-rose-100 dark:border-gray-600 font-medium text-[11px] shadow-2xs">
+                    <label className="inline-flex items-center gap-1 bg-white dark:bg-gray-700 px-2 py-0.5 rounded-md border border-rose-100 dark:border-gray-600 font-medium text-[11px] shadow-2xs">
                       <span className="text-brand-light-text dark:text-gray-400 text-[10px]">Qtde:</span>
-                      <strong className="text-brand-text dark:text-white font-bold">{item.quantity}</strong>
-                    </span>
-                    <span className="inline-flex items-center gap-1 bg-white dark:bg-gray-700 px-2 py-0.5 rounded-md border border-rose-100 dark:border-gray-600 font-medium text-[11px] shadow-2xs">
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={item.quantity}
+                        onChange={(e) => handleItemChange(item.id, { quantity: safeParseFloat(e.target.value) })}
+                        className="w-16 min-h-11 px-1 text-base text-center font-bold text-brand-text dark:text-white bg-transparent outline-none"
+                        aria-label="Quantidade fiscal"
+                      />
+                    </label>
+                    <span className="inline-flex items-center gap-1 bg-white dark:bg-gray-700 px-2 py-0.5 rounded-md border border-rose-100 dark:border-gray-600 font-medium text-[11px] shadow-2xs min-h-11">
                       <span className="text-brand-light-text dark:text-gray-400 text-[10px]">UN:</span>
                       <strong className="text-brand-text dark:text-white font-bold">{item.unit || 'UN'}</strong>
                     </span>
-                    <span className="inline-flex items-center gap-1 bg-white dark:bg-gray-700 px-2 py-0.5 rounded-md border border-rose-100 dark:border-gray-600 font-medium text-[11px] shadow-2xs">
+                    <label className="inline-flex items-center gap-1 bg-white dark:bg-gray-700 px-2 py-0.5 rounded-md border border-rose-100 dark:border-gray-600 font-medium text-[11px] shadow-2xs">
                       <span className="text-brand-light-text dark:text-gray-400 text-[10px]">Vl. Unit.:</span>
-                      <strong className="text-brand-text dark:text-white font-bold">{formatCurrency(item.unitPrice)}</strong>
-                    </span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={item.unitPrice}
+                        onChange={(e) => handleItemChange(item.id, { unitPrice: safeParseFloat(e.target.value) })}
+                        className="w-24 min-h-11 px-1 text-base text-right font-bold text-brand-text dark:text-white bg-transparent outline-none"
+                        aria-label="Valor unitário fiscal"
+                      />
+                    </label>
                   </div>
-                  
-                  <div className="inline-flex items-center gap-1.5 bg-rose-100/70 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-brand-primary dark:text-rose-300 px-2.5 py-0.5 rounded-md font-medium text-xs shadow-2xs">
+
+                  <div className="inline-flex items-center gap-1.5 bg-rose-100/70 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-brand-primary dark:text-rose-300 px-2.5 py-0.5 rounded-md font-medium text-xs shadow-2xs min-h-11">
                     <span className="text-[10px] font-semibold text-rose-700/80 dark:text-rose-300">Vl. Total:</span>
                     <strong className="font-bold">{formatCurrency(item.totalPrice)}</strong>
                   </div>
@@ -1295,7 +1505,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                     <select
                       value={item.category}
                       onChange={(e) => handleItemChange(item.id, { category: e.target.value as any })}
-                      className="w-full h-8 px-2 text-xs bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-medium text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition"
+                      className="w-full min-h-11 px-2 text-base bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-medium text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition"
                     >
                       <option value="ingredient">🥣 Ingrediente</option>
                       <option value="packaging">📦 Embalagem</option>
@@ -1326,7 +1536,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                               targetName: newLinkType === 'existing' ? item.rawName : item.targetName
                             });
                           }}
-                          className={`w-full h-8 px-2 text-xs rounded-lg font-medium outline-none border transition ${
+                          className={`w-full min-h-11 px-2 text-base rounded-lg font-medium outline-none border transition ${
                             item.linkType === 'existing'
                               ? 'bg-blue-50 dark:bg-blue-900/30 border-blue-300 dark:border-blue-600 text-blue-900 dark:text-blue-200'
                               : 'bg-rose-50/40 dark:bg-gray-700 border-rose-200 dark:border-gray-600 text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary'
@@ -1353,7 +1563,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                             type="text"
                             value={item.targetName}
                             onChange={(e) => handleItemChange(item.id, { targetName: e.target.value })}
-                            className="w-full h-8 px-2.5 text-xs bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-medium text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition placeholder:text-gray-400"
+                            className="w-full min-h-11 px-2.5 text-base bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-medium text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition placeholder:text-gray-400"
                             placeholder="Nome para cadastrar..."
                           />
                         ) : (
@@ -1377,24 +1587,37 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                       {/* Qtd. Embalagem & Unidade (col-span-12 no mobile, col-span-3 no desktop) */}
                       <div className="col-span-12 sm:col-span-3">
                         <label className="block text-[10px] font-bold uppercase text-brand-light-text dark:text-gray-400 tracking-wider mb-1">
-                          {isEquipment ? 'Quantidade' : 'Qtd. Emb. & Unid.'}
+                          {isEquipment
+                            ? item.linkType === 'existing'
+                              ? 'Quantidade comprada'
+                              : 'Quantidade'
+                            : 'Qtd. Emb. & Unid.'}
                         </label>
                         <div className={isEquipment ? 'w-full' : 'grid grid-cols-2 gap-1.5'}>
                           <input
                             type="number"
                             step="any"
-                            value={item.packageAmount}
-                            onChange={(e) =>
-                              handleItemChange(item.id, { packageAmount: safeParseFloat(e.target.value) })
-                            }
-                            className="w-full h-8 px-2 text-xs text-center bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-semibold text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition"
+                            // F7: equipamento VINCULADO — o campo edita a
+                            // quantidade da COMPRA (item.quantity, inicial =
+                            // Qtde. fiscal), não o estoque (packageAmount).
+                            // Equipamento NOVO continua editando packageAmount.
+                            value={isEquipment && item.linkType === 'existing' ? item.quantity : item.packageAmount}
+                            onChange={(e) => {
+                              const v = safeParseFloat(e.target.value);
+                              if (isEquipment && item.linkType === 'existing') {
+                                handleItemChange(item.id, { quantity: v });
+                              } else {
+                                handleItemChange(item.id, { packageAmount: v });
+                              }
+                            }}
+                            className="w-full min-h-11 px-2 text-base text-center bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-semibold text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition"
                             placeholder="Qtd"
                           />
                           {!isEquipment && (
                             <select
                               value={item.targetUnit}
                               onChange={(e) => handleItemChange(item.id, { targetUnit: e.target.value as any })}
-                              className="w-full h-8 px-2 text-xs bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-semibold text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition"
+                              className="w-full min-h-11 px-2 text-base bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-semibold text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition"
                             >
                               {isIngredient ? (
                                 <>
@@ -1425,14 +1648,16 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                     pode corrigi-lo aqui (antes o cartão não tinha campo de
                     preço e o item manual nascia com preço 0 sem como
                     editar). Para item manual (total 0), o preço digitado
-                    alimenta também o total do cupom. */}
+                    alimenta também o total do cupom. Para EQUIPAMENTO o
+                    campo é o VALOR TOTAL PAGO da compra (F12) — o rótulo
+                    antigo induzia a digitar o unitário, gravado como total. */}
                 {!isIgnore && (
                   <div className="px-2.5 sm:px-3 pt-2 pb-2.5 border-t border-rose-100/70 dark:border-gray-700/70 flex flex-wrap items-center gap-x-3 gap-y-1.5">
                     <label className="text-[10px] font-bold uppercase text-brand-light-text dark:text-gray-400 tracking-wider">
-                      Preço por embalagem
+                      {isEquipment ? 'Valor total pago' : 'Preço por embalagem'}
                     </label>
                     <div className="flex items-center gap-1">
-                      <span className="text-xs font-bold text-brand-text dark:text-gray-100">R$</span>
+                      <span className="text-base font-bold text-brand-text dark:text-gray-100">R$</span>
                       <input
                         type="number"
                         step="0.01"
@@ -1440,19 +1665,31 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
                         value={item.packagePrice}
                         onChange={(e) => {
                           const v = safeParseFloat(e.target.value);
-                          handleItemChange(item.id, {
-                            packagePrice: v,
-                            ...(item.totalPrice === 0
-                              ? { unitPrice: v, totalPrice: v * (item.quantity || 1) }
-                              : {})
-                          });
+                          if (isEquipment) {
+                            // Total pago: acompanha a linha fiscal (total e
+                            // unitário) para não divergir do cupom.
+                            handleItemChange(item.id, {
+                              packagePrice: v,
+                              totalPrice: v,
+                              unitPrice: (item.quantity || 1) > 0 ? v / (item.quantity || 1) : v
+                            });
+                          } else {
+                            handleItemChange(item.id, {
+                              packagePrice: v,
+                              ...(item.totalPrice === 0
+                                ? { unitPrice: v, totalPrice: v * (item.quantity || 1) }
+                                : {})
+                            });
+                          }
                         }}
-                        className="w-24 h-8 px-2 text-xs text-right bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-semibold text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition"
+                        className="w-28 min-h-11 px-2 text-base text-right bg-rose-50/40 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-lg font-semibold text-brand-text dark:text-gray-100 focus:bg-white focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition"
                         placeholder="0,00"
                       />
                     </div>
                     <span className="text-[10px] text-gray-500 dark:text-gray-400">
-                      1 embalagem ({item.packageAmount} {item.targetUnit}) = {formatCurrency(item.packagePrice)} · este é o preço que vai para o cadastro
+                      {isEquipment
+                        ? `${item.quantity} ${item.quantity === 1 ? 'unidade comprada' : 'unidades compradas'} · total pago ${formatCurrency(item.packagePrice)} · este é o valor que vai para o cadastro`
+                        : `1 embalagem (${item.packageAmount} ${item.targetUnit}) = ${formatCurrency(item.packagePrice)} · este é o preço que vai para o cadastro`}
                     </span>
                   </div>
                 )}
@@ -1465,7 +1702,7 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
             <button
               type="button"
               onClick={handleAddNewManualItem}
-              className="py-2 px-4 bg-white dark:bg-gray-800 border-2 border-dashed border-rose-200 dark:border-gray-600 hover:border-brand-primary hover:bg-rose-50/70 dark:hover:bg-gray-700 text-brand-primary dark:text-rose-300 rounded-xl text-xs font-bold transition flex items-center gap-2 shadow-xs"
+              className="min-h-11 px-4 bg-white dark:bg-gray-800 border-2 border-dashed border-rose-200 dark:border-gray-600 hover:border-brand-primary hover:bg-rose-50/70 dark:hover:bg-gray-700 text-brand-primary dark:text-rose-300 rounded-xl text-sm font-bold transition flex items-center gap-2 shadow-xs"
             >
               <PlusIcon className="w-4 h-4" />
               <span>+ Adicionar Outro Item ao Cupom</span>
@@ -1493,17 +1730,22 @@ export const ReviewReceiptModal: React.FC<ReviewReceiptModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2.5 ml-auto">
+            {confirmError && (
+              <span role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400 max-w-[280px] text-right">
+                {confirmError}
+              </span>
+            )}
             <button
               type="button"
               onClick={onClose}
-              className="py-2 px-3 text-xs sm:text-sm font-semibold text-brand-light-text dark:text-gray-300 hover:text-brand-text transition"
+              className="min-h-11 px-3 text-sm font-semibold text-brand-light-text dark:text-gray-300 hover:text-brand-text transition"
             >
               Cancelar
             </button>
             <button
               type="button"
               onClick={handleConfirmAll}
-              className="py-2 px-4 bg-brand-primary hover:bg-rose-600 text-white font-bold rounded-xl shadow-md shadow-rose-500/25 transition flex items-center gap-1.5 text-xs sm:text-sm"
+              className="min-h-11 px-4 bg-brand-primary hover:bg-rose-600 text-white font-bold rounded-xl shadow-md shadow-rose-500/25 transition flex items-center gap-1.5 text-sm"
             >
               <CheckCircleIcon className="w-4 h-4" />
               <span>Confirmar & Atualizar</span>

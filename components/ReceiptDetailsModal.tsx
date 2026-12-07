@@ -27,11 +27,25 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
 
   if (!receipt) return null;
 
+  // Guarda para cupom legado sem `items` (rodada 3, R9): sem ela o modal
+  // quebra em .length/.map.
+  const receiptItems = receipt.items || [];
+
   const formattedDate = new Date(receipt.date + 'T12:00:00').toLocaleDateString('pt-BR', {
     day: '2-digit',
     month: '2-digit',
     year: 'numeric'
   });
+
+  // Série e número da NFC-e (rodada 3, R9): antes só a série aparecia.
+  const seriesNumberLabel =
+    receipt.series && receipt.nfcNumber
+      ? `Série ${receipt.series} · NFC-e ${receipt.nfcNumber}`
+      : receipt.nfcNumber
+      ? `NFC-e ${receipt.nfcNumber}`
+      : receipt.series
+      ? `Série ${receipt.series}`
+      : 'NFC-e';
 
   return createPortal(
     <div className="fixed inset-0 z-[99999] flex items-center justify-center bg-black/90 backdrop-blur-md p-4 animate-fade-in">
@@ -51,7 +65,7 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
           </div>
           <button
             onClick={onClose}
-            className="p-2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-full hover:bg-rose-100 dark:hover:bg-gray-700 transition"
+            className="min-h-11 min-w-11 p-2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-full hover:bg-rose-100 dark:hover:bg-gray-700 transition flex items-center justify-center"
           >
             <XMarkIcon className="w-6 h-6" />
           </button>
@@ -65,7 +79,7 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
           </div>
           <div>
             <p className="text-gray-400 text-[11px] uppercase font-semibold">Itens Registrados</p>
-            <p className="font-bold text-base text-brand-text dark:text-gray-200">{receipt.items.length} itens</p>
+            <p className="font-bold text-base text-brand-text dark:text-gray-200">{receiptItems.length} itens</p>
           </div>
           <div>
             <p className="text-gray-400 text-[11px] uppercase font-semibold">Pagamento</p>
@@ -73,7 +87,7 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
           </div>
           <div>
             <p className="text-gray-400 text-[11px] uppercase font-semibold">Série / Número</p>
-            <p className="font-mono text-brand-text dark:text-gray-200">{receipt.series ? `Série ${receipt.series}` : 'NFC-e'}</p>
+            <p className="font-mono text-brand-text dark:text-gray-200">{seriesNumberLabel}</p>
           </div>
         </div>
 
@@ -100,7 +114,7 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-rose-100/60 dark:divide-gray-700/60">
-                {receipt.items.map((item, i) => (
+                {receiptItems.map((item, i) => (
                   <tr key={item.id || i} className="hover:bg-rose-50/30 dark:hover:bg-gray-700/30">
                     <td className="p-3 font-medium text-brand-text dark:text-gray-200">
                       <div>{item.targetName || item.rawName}</div>
@@ -148,7 +162,7 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
           {onDelete && !confirmingDelete && (
             <button
               onClick={() => setConfirmingDelete(true)}
-              className="px-4 py-2 text-xs font-semibold text-red-600 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-xl transition flex items-center gap-1.5"
+              className="px-4 min-h-11 text-sm font-semibold text-red-600 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-xl transition flex items-center gap-1.5"
             >
               <TrashIcon className="w-4 h-4" />
               Excluir Cupom
@@ -164,7 +178,7 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
                   onDelete(receipt.id);
                   onClose();
                 }}
-                className="px-4 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl transition flex items-center gap-1.5"
+                className="px-4 min-h-11 text-sm font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl transition flex items-center gap-1.5"
               >
                 <TrashIcon className="w-4 h-4" />
                 Excluir mesmo?
@@ -174,14 +188,14 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
           {confirmingDelete ? (
             <button
               onClick={() => setConfirmingDelete(false)}
-              className="px-6 py-2.5 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-brand-text dark:text-gray-200 font-semibold rounded-xl transition ml-auto text-xs sm:text-sm shrink-0"
+              className="px-6 min-h-11 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-brand-text dark:text-gray-200 font-semibold rounded-xl transition ml-auto text-sm shrink-0"
             >
               Cancelar
             </button>
           ) : (
             <button
               onClick={onClose}
-              className="px-6 py-2.5 bg-brand-primary hover:bg-rose-600 text-white font-semibold rounded-xl transition ml-auto text-xs sm:text-sm"
+              className="px-6 min-h-11 bg-brand-primary hover:bg-rose-600 text-white font-semibold rounded-xl transition ml-auto text-sm"
             >
               Fechar
             </button>

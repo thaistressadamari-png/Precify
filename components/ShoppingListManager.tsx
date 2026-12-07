@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import type { PurchaseOrder, Recipe, Ingredient } from '../types';
+import type { PurchaseOrder, Recipe, Ingredient, Packaging } from '../types';
 import { formatCurrency } from './utils';
 import { formatAmountWithUnit, formatOrderForWhatsApp, generatePurchaseOrder } from './shoppingCalculator';
 import { ConfirmModal } from './ConfirmModal';
@@ -16,6 +16,7 @@ interface ShoppingListManagerProps {
   recipes: Recipe[];
   ingredients: Ingredient[];
   fillings: Recipe[];
+  packagingItems?: Packaging[];
   onSaveOrder: (order: PurchaseOrder) => void;
   onDeleteOrder: (orderId: string) => void;
   onNavigateToRecipes: () => void;
@@ -28,6 +29,7 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
   recipes,
   ingredients,
   fillings,
+  packagingItems,
   onSaveOrder,
   onDeleteOrder,
   onNavigateToRecipes,
@@ -51,6 +53,7 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
   const [newOrderName, setNewOrderName] = useState('');
   const [selectedRecipesMap, setSelectedRecipesMap] = useState<Record<string, number>>({});
   const [modalSearchTerm, setModalSearchTerm] = useState('');
+  const [createOrderError, setCreateOrderError] = useState<string | null>(null);
 
   const currentOrder = useMemo(() => {
     if (!activeOrderId) return null;
@@ -93,10 +96,14 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
     // Se todos marcados, sugere ou atualiza status para completed
     const allChecked = updatedItems.length > 0 && updatedItems.every(i => i.checked);
     const anyChecked = updatedItems.some(i => i.checked);
+    // Desmarcar tira a lista de "Concluída": volta para em compras, ou para
+    // pendente quando nenhum item está marcado.
     let newStatus = currentOrder.status;
     if (allChecked) {
       newStatus = 'completed';
-    } else if (anyChecked && currentOrder.status === 'pending') {
+    } else if (!anyChecked) {
+      newStatus = 'pending';
+    } else {
       newStatus = 'in_progress';
     }
 
@@ -109,18 +116,21 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
 
   const handleUpdateItemPackages = (itemId: string, delta: number) => {
     if (!currentOrder) return;
-    const updatedItems = currentOrder.items.map(item => {
-      if (item.id === itemId) {
-        const newPkgCount = Math.max(1, item.packagesToBuy + delta);
-        const newEstimatedCost = newPkgCount * item.packagePrice;
-        return {
-          ...item,
-          packagesToBuy: newPkgCount,
-          estimatedCost: newEstimatedCost,
-        };
-      }
-      return item;
-    });
+    // Zerar pacotes remove a linha da lista (antes travava em 1).
+    const updatedItems = currentOrder.items
+      .map(item => {
+        if (item.id === itemId) {
+          const newPkgCount = Math.max(0, item.packagesToBuy + delta);
+          const newEstimatedCost = newPkgCount * item.packagePrice;
+          return {
+            ...item,
+            packagesToBuy: newPkgCount,
+            estimatedCost: newEstimatedCost,
+          };
+        }
+        return item;
+      })
+      .filter(item => item.packagesToBuy > 0);
 
     const newTotalCost = updatedItems.reduce((acc, curr) => acc + curr.estimatedCost, 0);
 
@@ -132,7 +142,7 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
   };
 
   const handleToggleCheckAll = () => {
-    if (!currentOrder) return;
+    if (!currentOrder || currentOrder.items.length === 0) return;
     const allChecked = currentOrder.items.every(i => i.checked);
     const updatedItems = currentOrder.items.map(i => ({ ...i, checked: !allChecked }));
     onSaveOrder({
@@ -178,6 +188,7 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
     const now = new Date();
     setNewOrderName(`Produção ${now.toLocaleDateString('pt-BR')}`);
     setModalSearchTerm('');
+    setCreateOrderError(null);
     setIsCreateModalOpen(true);
   };
 
@@ -196,7 +207,7 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
   const handleModalBatchChange = (recipeId: string, batches: number) => {
     setSelectedRecipesMap(prev => ({
       ...prev,
-      [recipeId]: Math.max(0.5, batches),
+      [recipeId]: Math.max(0.1, batches),
     }));
   };
 
@@ -211,12 +222,13 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
       .filter((s): s is { recipe: Recipe; batches: number } => s !== null);
 
     if (selections.length === 0) {
-      alert('Selecione pelo menos uma receita para gerar a lista de compras.');
+      setCreateOrderError('Selecione pelo menos uma receita para gerar a lista de compras.');
       return;
     }
 
-    const newOrder = generatePurchaseOrder(selections, ingredients, fillings, newOrderName);
+    const newOrder = generatePurchaseOrder(selections, ingredients, fillings, newOrderName, packagingItems);
     onSaveOrder(newOrder);
+    setCreateOrderError(null);
     setIsCreateModalOpen(false);
     setActiveOrderId(newOrder.id);
   };
@@ -358,7 +370,7 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
                 onClick={handleToggleCheckAll}
                 className="text-xs text-brand-primary dark:text-rose-300 hover:underline font-semibold"
               >
-                {checkedItemsCount === totalItemsCount ? 'Desmarcar todos' : 'Marcar todos como comprados'}
+                {totalItemsCount > 0 && checkedItemsCount === totalItemsCount ? 'Desmarcar todos' : 'Marcar todos como comprados'}
               </button>
             </div>
             <div className="w-full bg-rose-100 dark:bg-gray-700 h-2.5 rounded-full overflow-hidden">
@@ -419,7 +431,7 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
                         type="checkbox"
                         checked={item.checked}
                         onChange={() => handleToggleItemCheck(item.id)}
-                        className="w-5 h-5 rounded text-emerald-600 focus:ring-emerald-500 cursor-pointer border-gray-300 dark:border-gray-600 dark:bg-gray-700"
+                        className="w-6 h-6 rounded text-emerald-600 focus:ring-emerald-500 cursor-pointer border-gray-300 dark:border-gray-600 dark:bg-gray-700"
                       />
                     </td>
                     <td className="py-3 px-4 font-semibold text-brand-text dark:text-gray-200">
@@ -443,8 +455,8 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
                         <button
                           type="button"
                           onClick={() => handleUpdateItemPackages(item.id, -1)}
-                          className="print:hidden w-6 h-6 rounded bg-rose-100 hover:bg-rose-200 dark:bg-gray-700 text-brand-primary dark:text-rose-200 text-xs font-bold transition flex items-center justify-center disabled:opacity-30"
-                          disabled={item.packagesToBuy <= 1}
+                          className="print:hidden w-11 h-11 rounded bg-rose-100 hover:bg-rose-200 dark:bg-gray-700 text-brand-primary dark:text-rose-200 text-xs font-bold transition flex items-center justify-center disabled:opacity-30"
+                          disabled={item.packagesToBuy <= 0}
                           title="Diminuir 1 pacote"
                         >
                           -
@@ -455,7 +467,7 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
                         <button
                           type="button"
                           onClick={() => handleUpdateItemPackages(item.id, 1)}
-                          className="print:hidden w-6 h-6 rounded bg-rose-100 hover:bg-rose-200 dark:bg-gray-700 text-brand-primary dark:text-rose-200 text-xs font-bold transition flex items-center justify-center"
+                          className="print:hidden w-11 h-11 rounded bg-rose-100 hover:bg-rose-200 dark:bg-gray-700 text-brand-primary dark:text-rose-200 text-xs font-bold transition flex items-center justify-center"
                           title="Adicionar 1 pacote extra"
                         >
                           +
@@ -795,6 +807,11 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
             </div>
 
             <form onSubmit={handleCreateOrderSubmit} className="p-5 overflow-y-auto space-y-5 flex-1">
+              {createOrderError && (
+                <div role="alert" className="bg-rose-50 dark:bg-rose-900/30 border border-rose-200 dark:border-rose-800 rounded-xl px-4 py-3 text-sm text-brand-primary dark:text-rose-200">
+                  {createOrderError}
+                </div>
+              )}
               <div>
                 <label className="block text-sm font-semibold text-brand-text dark:text-gray-200 mb-1.5">
                   Nome da Ordem de Compra:
@@ -872,7 +889,7 @@ export const ShoppingListManager: React.FC<ShoppingListManagerProps> = ({
                                 step="0.5"
                                 value={batchCount}
                                 onChange={(e) => handleModalBatchChange(recipe.id, parseFloat(e.target.value) || 1)}
-                                className="w-16 px-2 py-1 text-xs border border-rose-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-center font-bold"
+                                className="w-20 min-h-11 px-2 py-1 text-base border border-rose-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-center font-bold"
                               />
                             </div>
                           )}

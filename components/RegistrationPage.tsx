@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect } from 'react';
-import { auth, db, googleProvider, getConfiguredTrialDays } from './firebase';
+import { auth, db, googleProvider, getConfiguredTrialDays, getGooglePopupErrorMessage } from './firebase';
 import { createUserWithEmailAndPassword, updateProfile, signInWithPopup } from 'firebase/auth';
 import { doc, setDoc, getDoc, Timestamp } from 'firebase/firestore';
 import { GoogleIcon } from './icons/GoogleIcon';
@@ -10,26 +10,46 @@ import { trackEvent } from './utils';
 // L27a: normaliza o e-mail antes de chamar o Firebase.
 export const normalizeEmail = (email: string): string => email.trim().toLowerCase();
 
+// R16 (rodada 3): descarta o código do país (+55) quando o número vem com
+// 12–13 dígitos começando com `55` — antes, o `slice(0, 11)` cortava o
+// final do número e corrompia o telefone (ex.: "+55 11 99999-8888" virava
+// "(55) 11999-9988"). DDD `55` não existe no Brasil, então não há ambiguidade.
+const stripBrazilCountryCode = (digits: string): string =>
+  (digits.length === 12 || digits.length === 13) && digits.startsWith('55') ? digits.slice(2) : digits;
+
 // M19: máscara de telefone que trata fixo (10 dígitos) e celular (11 dígitos).
 // Fixo: "(11) 3333-4444" (4+4). Celular: "(11) 99999-8888" (5+4). O hífen só
 // vai após o 5º dígito quando há 11 dígitos; com 10 dígitos o agrupamento
 // é 4+4 e nenhum dígito é perdido.
 export const formatPhone = (value: string) => {
-  const digits = value.replace(/\D/g, '').slice(0, 11);
+  const digits = stripBrazilCountryCode(value.replace(/\D/g, '')).slice(0, 11);
   if (digits.length <= 2) return digits.length > 0 ? `(${digits}` : '';
   if (digits.length <= 6) return `(${digits.slice(0, 2)}) ${digits.slice(2)}`;
   if (digits.length <= 10) return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
   return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
 };
 
-// Telefone válido: ao menos 10 dígitos (fixo com DDD) após remover a
-// máscara. "119" (3 dígitos) é rejeitado; "(11) 3333-4444" (10) e
-// "(11) 99999-8888" (11) passam. Também usado em Settings.tsx.
+// Telefone válido: 10–11 dígitos (fixo com DDD ou celular) após remover a
+// máscara e o código do país. "119" (3 dígitos) é rejeitado; "(11) 3333-4444"
+// (10) e "(11) 99999-8888" (11) passam. Sequências de um dígito só
+// ("0000000000", "9999999999") são rejeitadas. Também usado em Settings.tsx.
 export const getPhoneDigits = (value: string): string => value.replace(/\D/g, '');
-export const isValidPhone = (value: string): boolean => getPhoneDigits(value).length >= 10;
+export const isValidPhone = (value: string): boolean => {
+  const digits = stripBrazilCountryCode(getPhoneDigits(value));
+  if (digits.length < 10 || digits.length > 11) return false;
+  return !/^(\d)\1+$/.test(digits);
+};
+
+// R16: validação de formato de e-mail (mesmo padrão de `Settings.tsx`:
+// rejeita também pontos duplos, ex.: "a..b@c.com").
+export const isValidRegistrationEmail = (email: string): boolean => {
+  const trimmed = email.trim();
+  return !trimmed.includes('..') && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed);
+};
 
 export interface RegistrationFormInput {
   fullName: string;
+  email: string;
   phone: string;
   password: string;
   confirmPassword: string;
@@ -39,14 +59,17 @@ export interface RegistrationFormInput {
  * Valida os dados do cadastro antes de criar a conta. Retorna a mensagem de
  * erro ou null quando válido. O nome é validado após `trim()` (nome só com
  * espaços é rejeitado, mesmo padrão da validação de nome de ingrediente da
- * rodada 1) e o telefone precisa ter ao menos 10 dígitos.
+ * rodada 1) e o telefone precisa ter 10–11 dígitos.
  */
 export const validateRegistrationFormInput = (formData: RegistrationFormInput): string | null => {
   if (!formData.fullName.trim()) {
     return 'Por favor, informe seu nome completo.';
   }
+  if (!isValidRegistrationEmail(formData.email)) {
+    return 'Informe um e-mail válido.';
+  }
   if (!isValidPhone(formData.phone)) {
-    return 'Informe um telefone válido com DDD (ao menos 10 dígitos).';
+    return 'Informe um telefone válido com DDD (10 ou 11 dígitos).';
   }
   if (formData.password !== formData.confirmPassword) {
     return 'As senhas não coincidem.';
@@ -167,6 +190,7 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
             trialEndsAt: trialTimestamp,
             hasGivenFeedback: false,
             isSubscribed: false,
+            role: 'user',
         };
         await setDocWithRetry(doc(db, "users", user.uid), userData);
 
@@ -178,6 +202,7 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
             trialEndsAt: trialTimestamp,
             hasGivenFeedback: false,
             isSubscribed: false,
+            role: 'user',
         };
         onRegisterSuccess(fullUser);
     } catch (error: any) {
@@ -213,7 +238,10 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
       const result = await signInWithPopup(auth, googleProvider);
       user = result.user;
     } catch (error: any) {
-      if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
+      const popupError = getGooglePopupErrorMessage(error?.code);
+      if (popupError) {
+        setError(popupError);
+      } else if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
         setError('Cadastro com Google cancelado.');
       } else if (error?.code === 'auth/network-request-failed') {
         setError('Falha de conexão. Verifique sua internet e tente novamente.');
@@ -255,6 +283,7 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
           trialEndsAt: trialTimestamp,
           hasGivenFeedback: false,
           isSubscribed: false,
+          role: 'user',
         };
         // M20: retry no setDoc. Não há rollback aqui: a conta Google já
         // existe fora do app e o login seguinte recria o documento.
@@ -267,6 +296,7 @@ export const RegistrationPage: React.FC<RegistrationPageProps> = ({ onRegisterSu
             trialEndsAt: trialTimestamp,
             hasGivenFeedback: false,
             isSubscribed: false,
+            role: 'user',
         };
       }
       onRegisterSuccess(appUser);

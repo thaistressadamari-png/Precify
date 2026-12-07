@@ -1,4 +1,4 @@
-import type { Recipe, Ingredient, Unit, PurchaseOrder, PurchaseOrderItem, PurchaseOrderRecipeRef } from '../types';
+import type { Recipe, Ingredient, Packaging, Unit, PurchaseOrder, PurchaseOrderItem, PurchaseOrderRecipeRef } from '../types';
 
 /**
  * Normaliza e converte quantidades entre unidades compatíveis (g <-> kg, ml <-> l, un <-> un).
@@ -71,6 +71,17 @@ function extractIngredientsFromRecipe(
 
   recipe.ingredientSections?.forEach(section => {
     section.ingredients?.forEach(item => {
+      // Linha sem `ingredientId` (dado legado/importado): nunca derrubar a
+      // geração da lista — pular a linha com aviso.
+      if (!item || typeof item.ingredientId !== 'string') {
+        addWarning(warnings, `Uma linha da receita "${recipe.name}" não tem ingrediente vinculado — item ignorado na lista de compras.`);
+        return;
+      }
+      // Quantidade 0 ou negativa: filtrar com aviso, nunca gerar linha.
+      if (!(item.amount > 0)) {
+        addWarning(warnings, `Ingrediente com identificador "${item.ingredientId}" em "${recipe.name}" tem quantidade inválida (0 ou negativa) — item ignorado na lista de compras.`);
+        return;
+      }
       const totalAmount = item.amount * multiplier;
 
       // Verifica se o item é um recheio composto (ex: filling-123)
@@ -133,17 +144,27 @@ function extractIngredientsFromRecipe(
  * Retorna a ordem com um campo aditivo `warnings`: avisos sobre itens
  * ignorados (sem correspondência no catálogo, recheio inválido) ou
  * desdobrados em linhas separadas por unidade incompatível.
+ * `catalogPackaging` é opcional: quando omitido, as embalagens das receitas
+ * não entram na ordem (comportamento antigo); quando informado, as linhas
+ * de `recipe.packaging` são agregadas por `packagingId` como itens da ordem.
  */
 export function generatePurchaseOrder(
   selections: RecipeSelection[],
   catalogIngredients: Ingredient[],
   allFillings: Recipe[] = [],
-  customName?: string
+  customName?: string,
+  catalogPackaging?: Packaging[]
 ): PurchaseOrder & { warnings: string[] } {
   const warnings: string[] = [];
 
   // 1. Filtrar seleções válidas com pelo menos 0.01 fornada
   const activeSelections = selections.filter(s => s.batches > 0);
+
+  // Total de linhas de ingredientes nas receitas selecionadas (para o
+  // aviso de ordem vazia: sem nenhuma linha, não há o que comprar).
+  const totalIngredientLines = activeSelections.reduce((count, sel) =>
+    count + (sel.recipe.ingredientSections ?? []).reduce((n, section) =>
+      n + (section?.ingredients ?? []).length, 0), 0);
 
   // 2. Extrair e acumular todos os insumos brutos.
   // Um ingrediente pode ter mais de uma linha quando aparece em unidades
@@ -207,9 +228,15 @@ export function generatePurchaseOrder(
     entries.forEach(req => {
       const name = catalogItem.name;
       const supplier = catalogItem.supplier || undefined;
-      const packageAmount = catalogItem.packageAmount || 1;
+      // Pacote com quantidade 0 ou negativa: nunca inventar "1" em
+      // silêncio — tratar como incompatível, com aviso, e ignorar o item.
+      if (!(catalogItem.packageAmount > 0)) {
+        addWarning(warnings, `O pacote de "${name}" tem quantidade inválida (0 ou negativa) — item ignorado na lista de compras.`);
+        return;
+      }
+      const packageAmount = catalogItem.packageAmount;
       const packageUnit = catalogItem.unit || req.unit;
-      const packagePrice = catalogItem.packagePrice || 0;
+      const packagePrice = catalogItem.packagePrice ?? 0;
 
       // Converter quantidade necessária para a unidade da embalagem comercial.
       // Conversão impossível (ex.: receita usa 100 g de ovo, pacote de 12 un):
@@ -221,6 +248,12 @@ export function generatePurchaseOrder(
         return;
       }
       const amountInPkgUnit = convertedToPackageUnit;
+
+      // Pacote sem preço cadastrado: o item some do total sem ninguém
+      // perceber — avisar (a linha continua na lista, com custo R$ 0,00).
+      if (!(packagePrice > 0) && req.amount > 0) {
+        addWarning(warnings, `Ingrediente "${name}": item sem preço cadastrado — não incluído no total estimado.`);
+      }
 
       // Calcular quantidade de pacotes comerciais inteiros necessários (teto / arredondamento para cima).
       // Quantidade 0 não compra nada: packagesToBuy = 0 (antes começava em 1).
@@ -249,6 +282,69 @@ export function generatePurchaseOrder(
     });
   });
 
+  // 4b. Embalagens das receitas selecionadas (R11): agregar por
+  // `packagingId` (quantidade × fornadas), pacotes = teto(qtd / amount do
+  // cadastro), preço = pacotes × preço do cadastro. Só quando o catálogo de
+  // embalagens foi informado; sem ele, mantém o comportamento antigo.
+  if (catalogPackaging) {
+    const rawPackagingMap = new Map<string, number>();
+    activeSelections.forEach(sel => {
+      (sel.recipe.packaging ?? []).forEach(recipePkg => {
+        if (!recipePkg || typeof recipePkg.packagingId !== 'string') {
+          addWarning(warnings, `Uma linha de embalagem da receita "${sel.recipe.name}" não tem embalagem vinculada — item ignorado na lista de compras.`);
+          return;
+        }
+        if (!(recipePkg.amount > 0)) {
+          addWarning(warnings, `Embalagem com identificador "${recipePkg.packagingId}" em "${sel.recipe.name}" tem quantidade inválida (0 ou negativa) — item ignorado na lista de compras.`);
+          return;
+        }
+        rawPackagingMap.set(
+          recipePkg.packagingId,
+          (rawPackagingMap.get(recipePkg.packagingId) ?? 0) + recipePkg.amount * sel.batches
+        );
+      });
+    });
+
+    rawPackagingMap.forEach((totalQuantity, packagingId) => {
+      const pkgData = catalogPackaging.find(p => p.id === packagingId);
+      if (!pkgData) {
+        addWarning(warnings, `Embalagem com identificador "${packagingId}" não foi encontrada no cadastro — item ignorado na lista de compras.`);
+        return;
+      }
+      if (!(pkgData.amount > 0)) {
+        addWarning(warnings, `A embalagem "${pkgData.name}" tem quantidade inválida (0 ou negativa) — item ignorado na lista de compras.`);
+        return;
+      }
+      const packagesToBuy = Math.ceil(totalQuantity / pkgData.amount);
+      const packagePrice = pkgData.price ?? 0;
+      if (!(packagePrice > 0) && totalQuantity > 0) {
+        addWarning(warnings, `Embalagem "${pkgData.name}": item sem preço cadastrado — não incluído no total estimado.`);
+      }
+      const estimatedCost = packagesToBuy * packagePrice;
+      totalEstimatedCost += estimatedCost;
+      items.push({
+        id: `poi-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+        ingredientId: `packaging-${packagingId}`,
+        ingredientName: pkgData.name,
+        supplier: undefined,
+        totalRequiredAmount: totalQuantity,
+        recipeUnit: pkgData.unit as unknown as Unit,
+        packageAmount: pkgData.amount,
+        packageUnit: pkgData.unit as unknown as Unit,
+        packagePrice,
+        packagesToBuy,
+        estimatedCost,
+        checked: false,
+      });
+    });
+  }
+
+  // Ordem vazia porque as receitas não tinham ingredientes (nem embalagens
+  // que gerassem itens): explicar, em vez de entregar uma lista em branco.
+  if (items.length === 0 && totalIngredientLines === 0) {
+    addWarning(warnings, 'As receitas selecionadas não têm ingredientes — a lista de compras ficou vazia.');
+  }
+
   // Ordenar itens por nome
   items.sort((a, b) => a.ingredientName.localeCompare(b.ingredientName, 'pt-BR'));
 
@@ -272,7 +368,10 @@ export function generatePurchaseOrder(
  * Formata a quantidade e unidade para exibição amigável
  */
 export function formatAmountWithUnit(amount: number, unit: Unit): string {
-  const formatted = amount % 1 === 0 ? amount.toString() : amount.toFixed(1).replace('.', ',');
+  // Até 2 casas decimais, sem zeros à toa (1,25 kg; 1,5 kg; 0,05 kg).
+  const formatted = amount % 1 === 0
+    ? amount.toString()
+    : amount.toFixed(2).replace(/0+$/, '').replace(/\.$/, '').replace('.', ',');
   return `${formatted} ${unit}`;
 }
 

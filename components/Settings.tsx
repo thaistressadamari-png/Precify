@@ -16,8 +16,11 @@ const inputFieldClasses = "mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700
 const buttonClasses = "bg-brand-primary hover:bg-rose-700 text-white font-bold py-2 px-4 rounded-lg shadow-md transition-transform transform hover:scale-105 disabled:bg-rose-300 disabled:cursor-not-allowed";
 
 // L27b: validação de e-mail por regex (antes era só `includes('@')`).
-export const isValidEmail = (email: string): boolean =>
-  /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
+// R16 (rodada 3): pontos duplos são rejeitados ("a..b@c.com" não passa).
+export const isValidEmail = (email: string): boolean => {
+  const trimmed = email.trim();
+  return !trimmed.includes('..') && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed);
+};
 
 export const normalizeEmail = (email: string): string => email.trim().toLowerCase();
 
@@ -151,9 +154,15 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
     setNumericDrafts((prev) => ({ ...prev, [field]: value }));
     setNumericError('');
     const parsed = parseSettingsNumber(value);
-    if (parsed !== null && parsed >= 0) {
-      onUpdateSettings({ ...settings, [name]: parsed });
+    if (parsed === null) return;
+    if (parsed < 0) return;
+    // R16: imposto acima de 100% não faz sentido — rejeita com erro embutido
+    // e mantém o valor anterior (o rascunho é restaurado no blur).
+    if (field === 'taxPercentage' && parsed > 100) {
+      setNumericError('O imposto não pode ser maior que 100% — o valor anterior foi mantido.');
+      return;
     }
+    onUpdateSettings({ ...settings, [name]: parsed });
   };
 
   const handleNumericInputBlur = (e: React.FocusEvent<HTMLInputElement>) => {
@@ -161,11 +170,13 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
     const field = name as NumericSettingField;
     setFocusedNumericField(null);
     const parsed = parseSettingsNumber(value);
-    if (parsed === null || parsed < 0) {
-      // Valor vazio, inválido ou negativo: não salva e restaura o anterior.
+    if (parsed === null || parsed < 0 || (field === 'taxPercentage' && parsed > 100)) {
+      // Valor vazio, inválido, negativo ou imposto > 100%: não salva e restaura o anterior.
       setNumericDrafts((prev) => ({ ...prev, [field]: String(settings[field] ?? '') }));
       if (value.trim() !== '') {
-        setNumericError('Valor inválido ou negativo não foi salvo — o valor anterior foi restaurado.');
+        setNumericError(field === 'taxPercentage' && parsed !== null && parsed > 100
+          ? 'O imposto não pode ser maior que 100% — o valor anterior foi restaurado.'
+          : 'Valor inválido ou negativo não foi salvo — o valor anterior foi restaurado.');
       }
     }
   };
@@ -208,7 +219,7 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onUpdateSettings, 
     setAccountError('');
     setAccountInfo('');
     if (!isValidPhone(phone)) {
-      setAccountError('Informe um telefone válido com DDD (ao menos 10 dígitos).');
+      setAccountError('Informe um telefone válido com DDD (10 ou 11 dígitos).');
       return;
     }
     setPhoneLoading(true);

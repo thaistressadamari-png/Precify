@@ -29,7 +29,9 @@ import { BookOpenIcon } from './components/icons/BookOpenIcon';
 import { AdjustmentsHorizontalIcon } from './components/icons/AdjustmentsHorizontalIcon';
 import { QuestionMarkCircleIcon } from './components/icons/QuestionMarkCircleIcon';
 import { FireIcon } from './components/icons/FireIcon';
-import { calculateCosts } from './components/costCalculator';
+import { buildIngredientsWithFillings, calculateCosts } from './components/costCalculator';
+// Reexportado por compatibilidade (testes e outros módulos importavam daqui).
+export { buildIngredientsWithFillings } from './components/costCalculator';
 import { generatePurchaseOrder } from './components/shoppingCalculator';
 import { LoginPage } from './components/LoginPage';
 import { LandingPage } from './components/LandingPage';
@@ -151,6 +153,71 @@ export const findRecipesUsingItem = (itemId: string, recipes: Recipe[], fillings
 export const hasAppDataChanged = (currentSnapshot: string, lastSavedSnapshot: string | null): boolean =>
   lastSavedSnapshot === null || currentSnapshot !== lastSavedSnapshot;
 
+/** Atraso (ms) antes da tentativa `attempt` (0-based) do retry de saveData (R15). */
+export const getSaveRetryDelayMs = (attempt: number): number => 500 * (attempt + 1);
+
+/** Normaliza o documento `appData/{uid}` lido do Firestore (load inicial e onSnapshot). */
+export const parseAppDataDoc = (data: any): {
+  ingredients: Ingredient[]; packaging: Packaging[]; equipment: Equipment[];
+  recipes: Recipe[]; fillings: Recipe[]; settings: AppSettings;
+  receipts: InvoiceReceipt[]; purchaseOrders: PurchaseOrder[]; priceChangeAlerts: PriceChangeAlert[];
+} => ({
+  ingredients: data.ingredients || defaultIngredients,
+  packaging: data.packaging || defaultPackaging,
+  equipment: data.equipment || defaultEquipment,
+  recipes: data.recipes || defaultRecipes,
+  fillings: data.fillings || [],
+  settings: mergeSettingsWithDefaults(data.settings),
+  receipts: data.receipts || [],
+  purchaseOrders: data.purchaseOrders || [],
+  priceChangeAlerts: data.priceChangeAlerts || [],
+});
+
+/**
+ * Guarda do listener remoto (R15): decide se um snapshot do Firestore pode
+ * sobrescrever o estado local. Só aplica quando (a) não há save em voo,
+ * (b) não há alterações locais não salvas e (c) o remoto difere do estado
+ * atual. Snapshots iguais ao último payload salvo são ecos das próprias
+ * escritas e nunca são aplicados.
+ */
+export const shouldApplyRemoteSnapshot = (args: {
+  saveInFlight: boolean;
+  hasUnsavedLocalChanges: boolean;
+  remoteSnapshot: string;
+  currentSnapshot: string;
+  lastSavedSnapshot: string | null;
+}): boolean => {
+  if (args.saveInFlight) return false;
+  if (args.hasUnsavedLocalChanges) return false;
+  if (args.lastSavedSnapshot !== null && args.remoteSnapshot === args.lastSavedSnapshot) return false;
+  return args.remoteSnapshot !== args.currentSnapshot;
+};
+
+/**
+ * Apara os alertas de preço ao limite, descartando os DISPENSADOS primeiro
+ * (R15, BAIXO — antes, `slice(0, 100)` descartava os mais antigos, inclusive
+ * não vistos). Preserva a ordem original (mais recentes primeiro).
+ */
+export const trimPriceChangeAlerts = (alerts: PriceChangeAlert[], max = 100): PriceChangeAlert[] => {
+  if (alerts.length <= max) return alerts;
+  const unseenCount = alerts.filter((a) => !a.dismissed).length;
+  const unseenToKeep = Math.min(unseenCount, max);
+  const dismissedToKeep = max - unseenToKeep;
+  let unseenSeen = 0;
+  let dismissedSeen = 0;
+  return alerts.filter((a) => {
+    if (!a.dismissed) {
+      unseenSeen += 1;
+      return unseenSeen <= unseenToKeep;
+    }
+    dismissedSeen += 1;
+    return dismissedSeen <= dismissedToKeep;
+  });
+};
+
+/** IDs de recheios e `buildIngredientsWithFillings` vivem em
+ * `components/costCalculator.ts` (compartilhados com o Dashboard). */
+
 const App: React.FC = () => {
   const [activeUser, setActiveUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -201,6 +268,13 @@ const App: React.FC = () => {
   // Pacote E1: erros visíveis de carga/salvamento (H9/H10/H12) e controle do autosave (H11/M32)
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  // Rodada 3 (R15): estado de rede/salvamento — indicador de offline, aviso
+  // de dados vindos do cache, erro de feedback e "alterações pendentes".
+  const [isOffline, setIsOffline] = useState<boolean>(() => typeof navigator !== 'undefined' && !navigator.onLine);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [paymentError, setPaymentError] = useState<string | null>(null);
@@ -208,6 +282,10 @@ const App: React.FC = () => {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [authRetryTick, setAuthRetryTick] = useState(0);
   const lastSavedSnapshotRef = useRef<string | null>(null);
+  // Rodada 3 (R15): true enquanto um setDoc está em voo — o listener
+  // onSnapshot ignora snapshots nesse intervalo (podem ser ecos/estados
+  // intermediários das próprias escritas).
+  const saveInFlightRef = useRef(false);
   // Rodada 2: espelha o globalConfig mais recente para o efeito de auth ler
   // `trialDays` SEM re-assinar o listener quando ele muda (a re-assinatura
   // disparava `trackEvent('login')` e um `getDoc` extra a cada mudança).
@@ -345,18 +423,14 @@ const App: React.FC = () => {
             // M32e: ignora o resultado se o usuário mudou no meio do carregamento.
             if (fetchUserId !== activeUserIdRef.current) return;
             if (docSnap.exists()) {
-                const data = docSnap.data();
-                const loaded = {
-                    ingredients: data.ingredients || defaultIngredients,
-                    packaging: data.packaging || defaultPackaging,
-                    equipment: data.equipment || defaultEquipment,
-                    recipes: data.recipes || defaultRecipes,
-                    fillings: data.fillings || [],
-                    settings: mergeSettingsWithDefaults(data.settings),
-                    receipts: data.receipts || [],
-                    purchaseOrders: data.purchaseOrders || [],
-                    priceChangeAlerts: data.priceChangeAlerts || [],
-                };
+                const loaded = parseAppDataDoc(docSnap.data());
+                // R15: dados vindos do cache local (offline) — avisar que o
+                // que está na tela pode não ser a versão mais recente da nuvem.
+                if (docSnap.metadata.fromCache) {
+                  setCacheNotice('Você está offline — exibindo os dados salvos neste aparelho. Eles podem não ser a versão mais recente da nuvem.');
+                } else {
+                  setCacheNotice(null);
+                }
                 setIngredients(loaded.ingredients);
                 setPackaging(loaded.packaging);
                 setEquipment(loaded.equipment);
@@ -398,6 +472,62 @@ const App: React.FC = () => {
     };
     fetchData();
   }, [userId, loadAttempt]);
+
+  // R15: indicador de offline (listeners `online`/`offline` do navegador).
+  useEffect(() => {
+    const goOnline = () => { setIsOffline(false); setCacheNotice(null); };
+    const goOffline = () => setIsOffline(true);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
+
+  // R15: sincronização em tempo real CONSERVADORA. Após o load inicial, um
+  // `onSnapshot` em `appData/{uid}` aplica o snapshot remoto SOMENTE quando
+  // a guarda `shouldApplyRemoteSnapshot` permite: sem save em voo, sem
+  // edição local não salva e remoto diferente do estado atual. Ecos das
+  // próprias escritas são ignorados.
+  // LIMITAÇÃO RESIDUAL: edições simultâneas nos dois aparelhos dentro da
+  // mesma janela de segundos ainda podem se sobrescrever — a correção
+  // completa exigiria escritas por campo (fora do escopo desta rodada).
+  useEffect(() => {
+    if (!userId) return;
+    const userDocRef = doc(db, "appData", userId);
+    const unsubscribe = onSnapshot(userDocRef, (docSnap) => {
+      if (!initialLoadComplete.current) return;
+      if (!docSnap.exists()) return;
+      if (docSnap.metadata.fromCache) return;
+      const remote = parseAppDataDoc(docSnap.data());
+      const remoteSnapshot = JSON.stringify(remote);
+      const current = latestDataRef.current;
+      if (!current) return;
+      const currentSnapshot = JSON.stringify(current);
+      const canApply = shouldApplyRemoteSnapshot({
+        saveInFlight: saveInFlightRef.current,
+        hasUnsavedLocalChanges: hasAppDataChanged(currentSnapshot, lastSavedSnapshotRef.current),
+        remoteSnapshot,
+        currentSnapshot,
+        lastSavedSnapshot: lastSavedSnapshotRef.current,
+      });
+      if (!canApply) return;
+      setIngredients(remote.ingredients);
+      setPackaging(remote.packaging);
+      setEquipment(remote.equipment);
+      setRecipes(remote.recipes);
+      setFillings(remote.fillings);
+      setSettings(remote.settings);
+      setReceipts(remote.receipts);
+      setPurchaseOrders(remote.purchaseOrders);
+      setPriceChangeAlerts(remote.priceChangeAlerts);
+      lastSavedSnapshotRef.current = remoteSnapshot;
+    }, (error) => {
+      console.error('[SYNC] Falha no listener de sincronização:', error);
+    });
+    return () => unsubscribe();
+  }, [userId]);
   
   const cleanForFirestore = useCallback((obj: any): any => {
     if (obj === undefined || obj === null) return null;
@@ -417,22 +547,38 @@ const App: React.FC = () => {
     return obj;
   }, []);
 
+  // R15: retry com backoff DENTRO do saveData — 3 tentativas com atrasos
+  // crescentes (500 ms, 1000 ms), mesmo padrão de `setDocWithRetry` de
+  // RegistrationPage. O banner de erro só aparece depois que as 3 falham.
   const saveData = useCallback(async (dataToSave: any): Promise<boolean> => {
     if (!userId) return false;
     const userDocRef = doc(db, "appData", userId);
-    try {
-      const sanitized = cleanForFirestore(dataToSave);
-      // H10: merge para não apagar campos que outro cliente/versão tenha gravado.
-      await setDoc(userDocRef, sanitized, { merge: true });
-      console.log('✅ [FIRESTORE] Dados sincronizados com sucesso na nuvem!');
-      setSaveError(null);
-      return true;
-    } catch (error) {
-      console.error('❌ [FIRESTORE] Falha ao sincronizar dados com o Firebase:', error);
-      // H10: erro visível; a próxima mudança de estado tenta salvar de novo.
-      setSaveError('Falha ao sincronizar seus dados com a nuvem. Suas alterações estão salvas neste aparelho e serão enviadas novamente automaticamente — ou toque em "Tentar salvar agora".');
-      return false;
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        saveInFlightRef.current = true;
+        setIsSaving(true);
+        const sanitized = cleanForFirestore(dataToSave);
+        // H10: merge para não apagar campos que outro cliente/versão tenha gravado.
+        await setDoc(userDocRef, sanitized, { merge: true });
+        console.log('✅ [FIRESTORE] Dados sincronizados com sucesso na nuvem!');
+        setSaveError(null);
+        return true;
+      } catch (error) {
+        lastError = error;
+        console.error(`❌ [FIRESTORE] Falha ao sincronizar (tentativa ${attempt + 1}/3):`, error);
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, getSaveRetryDelayMs(attempt)));
+        }
+      } finally {
+        saveInFlightRef.current = false;
+        setIsSaving(false);
+      }
     }
+    console.error('❌ [FIRESTORE] Falha ao sincronizar dados com o Firebase após 3 tentativas:', lastError);
+    // H10: erro visível; a próxima mudança de estado tenta salvar de novo.
+    setSaveError('Falha ao sincronizar seus dados com a nuvem após 3 tentativas. Suas alterações estão salvas neste aparelho e serão enviadas novamente automaticamente — ou toque em "Tentar salvar agora".');
+    return false;
   }, [userId, cleanForFirestore]);
 
   // Mantém sempre a versão mais recente dos dados para o flush de saída (M32d).
@@ -440,11 +586,22 @@ const App: React.FC = () => {
     latestDataRef.current = { ingredients, packaging, equipment, recipes, fillings, settings, receipts, purchaseOrders, priceChangeAlerts };
   });
 
+  // R15: indicador imediato de "alterações pendentes" — compara o estado
+  // atual com o último snapshot salvo a cada render (o autosave confirma
+  // e limpa o indicador ao salvar com sucesso).
+  useEffect(() => {
+    if (!initialLoadComplete.current || !latestDataRef.current) return;
+    setHasUnsavedChanges(hasAppDataChanged(JSON.stringify(latestDataRef.current), lastSavedSnapshotRef.current));
+  });
+
   // Nova tentativa manual de salvamento (banner de erro H10).
   const retrySaveNow = useCallback(async () => {
     if (!latestDataRef.current) return;
     const ok = await saveData(latestDataRef.current);
-    if (ok) lastSavedSnapshotRef.current = JSON.stringify(latestDataRef.current);
+    if (ok) {
+      lastSavedSnapshotRef.current = JSON.stringify(latestDataRef.current);
+      setHasUnsavedChanges(false);
+    }
   }, [saveData]);
 
   useEffect(() => {
@@ -454,9 +611,18 @@ const App: React.FC = () => {
             const snapshot = JSON.stringify(current);
             // H11: sem mudança real desde o load/último save, não há nada a salvar
             // (antes, todo login reescrevia o documento inteiro 1,5 s depois).
-            if (!hasAppDataChanged(snapshot, lastSavedSnapshotRef.current)) return;
+            if (!hasAppDataChanged(snapshot, lastSavedSnapshotRef.current)) {
+              setHasUnsavedChanges(false);
+              return;
+            }
+            // R15: há mudança não salva — o indicador "alterações pendentes"
+            // aparece na área do banner até o save confirmar.
+            setHasUnsavedChanges(true);
             const ok = await saveData(current);
-            if (ok) lastSavedSnapshotRef.current = snapshot;
+            if (ok) {
+              lastSavedSnapshotRef.current = snapshot;
+              setHasUnsavedChanges(false);
+            }
         }
     }, 1500);
     return () => clearTimeout(handler);
@@ -464,6 +630,9 @@ const App: React.FC = () => {
 
   // M32d: flush do autosave ao sair/fechar a aba (best-effort — o navegador pode
   // não aguardar a escrita assíncrona; o retry automático na próxima mudança cobre o resto).
+  // R15: o flush também acontece em `visibilitychange` (quando a aba fica
+  // oculta — ex.: trocar de app no celular), que dispara antes do
+  // `beforeunload` e é mais confiável no mobile.
   useEffect(() => {
     const flush = () => {
       if (!userId || !initialLoadComplete.current || !latestDataRef.current) return;
@@ -471,26 +640,23 @@ const App: React.FC = () => {
         void saveData(latestDataRef.current);
       }
     };
+    const handleVisibilityChange = () => {
+      if (document.hidden) flush();
+    };
     window.addEventListener('beforeunload', flush);
-    return () => window.removeEventListener('beforeunload', flush);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [userId, saveData]);
   
+  // R4 (rodada 3): sintéticos de recheio calculados bottom-up com proteção
+  // anti-ciclo — ver `buildIngredientsWithFillings`.
   const ingredientsWithFillings = useMemo(() => {
     // (L32) Sem filtro por rendimento líquido: recheio com rendimento 0 não é
     // "excluído" — o custo dele é 0 com aviso (guarda em costCalculator).
-    const fillingsAsIngredients: Ingredient[] = fillings
-      .map(filling => {
-        const costs = calculateCosts(filling, ingredients, packaging, settings, 'filling');
-        return {
-            id: `filling-${filling.id}`,
-            name: `${filling.name} (Recheio)`,
-            packagePrice: costs.totalCost,
-            packageAmount: costs.netYieldAmount,
-            unit: filling.yieldUnit as Unit,
-            history: [],
-        };
-    });
-    return [...ingredients, ...fillingsAsIngredients];
+    return buildIngredientsWithFillings(ingredients, fillings, packaging, settings);
   }, [ingredients, fillings, packaging, settings]);
 
   const handleSaveRecipe = (recipe: Recipe) => {
@@ -583,7 +749,16 @@ const App: React.FC = () => {
     });
     setPage('packaging'); setPackagingToEdit(null);
   };
-  const handleDeletePackaging = (packagingId: string) => { setPackaging(prev => prev.filter(p => p.id !== packagingId)); };
+  // R11 (rodada 3): excluir uma embalagem usada também remove as linhas
+  // `RecipePackaging` que apontam para ela em receitas E recheios — antes
+  // a linha ficava órfã ("fantasma") e seu custo era desconsiderado em silêncio.
+  const handleDeletePackaging = (packagingId: string) => {
+    setPackaging(prev => prev.filter(p => p.id !== packagingId));
+    const stripLines = (list: Recipe[]): Recipe[] =>
+      list.map((r) => ({ ...r, packaging: (r.packaging || []).filter((p) => p.packagingId !== packagingId) }));
+    setRecipes(prev => stripLines(prev));
+    setFillings(prev => stripLines(prev));
+  };
 
   const handleAddNewEquipment = () => { setEquipmentToEdit(null); setPage('equipment-form'); };
   const handleEditEquipment = (item: Equipment) => { setEquipmentToEdit(item); setPage('equipment-form'); };
@@ -632,7 +807,8 @@ const App: React.FC = () => {
   ) => {
     if (newPriceChangeAlerts && newPriceChangeAlerts.length > 0) {
       // Alertas de preço mudado pela nota: os mais recentes primeiro, no máximo 100 guardados.
-      setPriceChangeAlerts(prev => [...newPriceChangeAlerts, ...prev].slice(0, 100));
+      // R15: ao aparar, os DISPENSADOS saem primeiro — alertas não vistos não somem no limite.
+      setPriceChangeAlerts(prev => trimPriceChangeAlerts([...newPriceChangeAlerts, ...prev], 100));
     }
     if (newIngredients.length > 0 || updatedIngredients.length > 0) {
       setIngredients(prev => {
@@ -697,12 +873,20 @@ const App: React.FC = () => {
   const handleFeedbackSubmit = async (feedback: string) => {
     if (!activeUser) return;
     setIsSubmittingFeedback(true);
+    setFeedbackError(null);
     try {
         await addDoc(collection(db, 'feedback'), { userId: activeUser.id, userName: activeUser.name, feedback, submittedAt: new Date() });
         await updateDoc(doc(db, "users", activeUser.id), { hasGivenFeedback: true });
         setActiveUser(prev => prev ? {...prev, hasGivenFeedback: true} : null);
         setShowFeedbackModal(false);
-    } catch (error) { console.error(error); } finally { setIsSubmittingFeedback(false); }
+    } catch (error) {
+      // R15: falha ao enviar feedback NÃO é mais silenciosa — o erro aparece
+      // embutido acima do modal (que permanece aberto) e o envio pode ser tentado de novo.
+      // O FeedbackModal não aceita prop de erro (fora dos arquivos do pacote H),
+      // então o erro é exibido pelo App, sobre o modal.
+      console.error(error);
+      setFeedbackError('Não foi possível enviar seu feedback. Verifique sua conexão e tente novamente.');
+    } finally { setIsSubmittingFeedback(false); }
   };
   
   const handleUserPaymentConfirmation = async () => {
@@ -740,7 +924,7 @@ const App: React.FC = () => {
   };
 
   const handleGeneratePurchaseOrderFromRecipes = (selections: { recipe: Recipe; batches: number }[]) => {
-    const newOrder = generatePurchaseOrder(selections, ingredients, fillings);
+    const newOrder = generatePurchaseOrder(selections, ingredients, fillings, undefined, packaging);
     handleSavePurchaseOrder(newOrder);
     setActiveShoppingOrderId(newOrder.id);
     setPage('shopping-list');
@@ -769,6 +953,7 @@ const App: React.FC = () => {
             recipes={recipes}
             ingredients={ingredients}
             fillings={fillings}
+            packagingItems={packaging}
             onSaveOrder={handleSavePurchaseOrder}
             onDeleteOrder={handleDeletePurchaseOrder}
             onNavigateToRecipes={() => setPage('recipes')}
@@ -797,12 +982,16 @@ const App: React.FC = () => {
             onImport={setRecipes}
             fillings={fillings}
             findRecipesUsing={findRecipesUsing}
-            onDuplicate={(r) => handleSaveRecipe({...r, id: generateUniqueId('recipe'), name: r.name + ' (Cópia)'})}
+            // R13 (rodada 3): deep copy de `ingredientSections` e `packaging` —
+            // o spread raso fazia a cópia compartilhar as seções com a original.
+            onDuplicate={(r) => handleSaveRecipe({ ...r, id: generateUniqueId('recipe'), name: r.name + ' (Cópia)', ingredientSections: JSON.parse(JSON.stringify(r.ingredientSections ?? [])), packaging: JSON.parse(JSON.stringify(r.packaging ?? [])) })}
             onGeneratePurchaseOrder={handleGeneratePurchaseOrderFromRecipes}
           />
         );
       case 'fillings':
-        return <Recipes recipes={fillings} type="filling" onAddNew={handleAddNewFilling} onEdit={handleEditFilling} onDelete={handleDeleteFilling} onViewDetails={handleViewFillingDetails} ingredients={ingredients} packagingItems={packaging} settings={settings} onImport={setFillings} findRecipesUsing={findRecipesUsing} onDuplicate={(f) => handleSaveFilling({...f, id: generateUniqueId('filling'), name: f.name + ' (Cópia)'})} />;
+        // R4: a lista de recheios também usa `ingredientsWithFillings` — um
+        // recheio que usa outro recheio precisa do sintético para o custo.
+        return <Recipes recipes={fillings} type="filling" onAddNew={handleAddNewFilling} onEdit={handleEditFilling} onDelete={handleDeleteFilling} onViewDetails={handleViewFillingDetails} ingredients={ingredientsWithFillings} packagingItems={packaging} settings={settings} onImport={setFillings} findRecipesUsing={findRecipesUsing} onDuplicate={(f) => handleSaveFilling({ ...f, id: generateUniqueId('filling'), name: f.name + ' (Cópia)', ingredientSections: JSON.parse(JSON.stringify(f.ingredientSections ?? [])), packaging: JSON.parse(JSON.stringify(f.packaging ?? [])) })} />;
       case 'settings':
         return <Settings settings={settings} onUpdateSettings={setSettings} user={activeUser!} onUserUpdate={handleUserUpdate} />;
       case 'support':
@@ -810,19 +999,19 @@ const App: React.FC = () => {
       case 'recipe-pricer':
         return <RecipePricer ingredients={ingredientsWithFillings} packagingItems={packaging} settings={settings} type="recipe" onSave={handleSaveRecipe} onCancel={() => setPage('recipes')} recipeToEdit={recipeToEdit} />;
       case 'recipe-details':
-        return recipeToView ? <RecipeDetails recipe={recipeToView} type="recipe" ingredients={ingredientsWithFillings} packagingItems={packaging} settings={settings} onEdit={handleEditRecipe} onDelete={handleDeleteRecipe} onClose={() => setPage('recipes')} onGeneratePurchaseOrder={(r) => handleGeneratePurchaseOrderFromRecipes([{ recipe: r, batches: 1 }])} /> : null;
+        return recipeToView ? <RecipeDetails recipe={recipeToView} type="recipe" ingredients={ingredientsWithFillings} packagingItems={packaging} settings={settings} onEdit={handleEditRecipe} onDelete={handleDeleteRecipe} onClose={() => setPage('recipes')} onGeneratePurchaseOrder={(r) => handleGeneratePurchaseOrderFromRecipes([{ recipe: r, batches: 1 }])} findRecipesUsing={findRecipesUsing} /> : null;
       case 'filling-pricer':
-        return <RecipePricer ingredients={ingredients} packagingItems={packaging} settings={settings} type="filling" onSave={handleSaveFilling} onCancel={() => setPage('fillings')} recipeToEdit={fillingToEdit} />;
+        return <RecipePricer ingredients={ingredientsWithFillings} packagingItems={packaging} settings={settings} type="filling" onSave={handleSaveFilling} onCancel={() => setPage('fillings')} recipeToEdit={fillingToEdit} />;
       case 'filling-details':
-        return fillingToView ? <RecipeDetails recipe={fillingToView} type="filling" ingredients={ingredients} packagingItems={packaging} settings={settings} onEdit={handleEditFilling} onDelete={handleDeleteFilling} onClose={() => setPage('fillings')} /> : null;
+        return fillingToView ? <RecipeDetails recipe={fillingToView} type="filling" ingredients={ingredientsWithFillings} packagingItems={packaging} settings={settings} onEdit={handleEditFilling} onDelete={handleDeleteFilling} onClose={() => setPage('fillings')} findRecipesUsing={findRecipesUsing} /> : null;
       case 'ingredient-form':
-        return <IngredientForm onSave={handleSaveIngredient} onCancel={() => setPage('ingredients')} ingredientToEdit={ingredientToEdit} mode={ingredientFormMode} />;
+        return <IngredientForm onSave={handleSaveIngredient} onCancel={() => setPage('ingredients')} ingredientToEdit={ingredientToEdit} mode={ingredientFormMode} existingNames={ingredients.map(i => i.name)} />;
       case 'packaging-form':
-        return <PackagingForm onSave={handleSavePackaging} onCancel={() => setPage('packaging')} packagingToEdit={packagingToEdit} />;
+        return <PackagingForm onSave={handleSavePackaging} onCancel={() => setPage('packaging')} packagingToEdit={packagingToEdit} existingNames={packaging.map(p => p.name)} />;
       case 'equipment-form':
         return <EquipmentForm onSave={handleSaveEquipment} onCancel={() => setPage('equipment')} equipmentToEdit={equipmentToEdit} />;
       case 'ingredient-details':
-        return ingredientToView ? <IngredientDetails ingredient={ingredientToView} onEdit={handleStartAddPurchase} onDelete={handleDeleteIngredient} onDeletePurchase={handleDeletePurchase} onClose={() => setPage('ingredients')} /> : null;
+        return ingredientToView ? <IngredientDetails ingredient={ingredientToView} onEdit={handleStartAddPurchase} onDelete={handleDeleteIngredient} onDeletePurchase={handleDeletePurchase} onClose={() => setPage('ingredients')} findRecipesUsing={findRecipesUsing} /> : null;
       default: return <div>Página não encontrada</div>;
     }
   };
@@ -862,7 +1051,7 @@ const App: React.FC = () => {
           <p className="mt-4 text-brand-light-text dark:text-gray-300 max-w-md">{authError}</p>
           <button
             onClick={() => { setAuthError(null); setAuthLoading(true); setAuthRetryTick((t) => t + 1); }}
-            className="mt-6 px-5 py-2.5 rounded-xl bg-brand-primary text-white text-sm font-semibold shadow-md hover:opacity-90 transition"
+            className="min-h-11 mt-6 px-5 py-2.5 rounded-xl bg-brand-primary text-white text-sm font-semibold shadow-md hover:opacity-90 transition"
           >
             Tentar novamente
           </button>
@@ -882,29 +1071,49 @@ const App: React.FC = () => {
       <span className="flex-1">{paymentError}</span>
       <button onClick={() => setPaymentError(null)} className="font-bold px-1" aria-label="Fechar aviso">×</button>
     </div>
-  )}<SubscriptionPage user={activeUser} onPaymentConfirmationClick={handleUserPaymentConfirmation} onLogout={handleLogout} globalConfig={globalConfig} />{showFeedbackModal && <FeedbackModal onSubmit={handleFeedbackSubmit} loading={isSubmittingFeedback} />}</>;
+  )}<SubscriptionPage user={activeUser} onPaymentConfirmationClick={handleUserPaymentConfirmation} onLogout={handleLogout} globalConfig={globalConfig} />{showFeedbackModal && <FeedbackModal onSubmit={handleFeedbackSubmit} loading={isSubmittingFeedback} />}{feedbackError && showFeedbackModal && (
+    <div role="alert" className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] max-w-md w-[calc(100%-2rem)] p-3 rounded-2xl bg-red-50 border border-red-200 text-red-800 text-sm flex items-center gap-3 shadow-lg">
+      <span className="flex-1">{feedbackError}</span>
+      <button onClick={() => setFeedbackError(null)} className="font-bold px-1 min-h-11 min-w-11" aria-label="Fechar aviso">×</button>
+    </div>
+  )}</>;
 
   if (dataLoading) return <div className="bg-rose-50 dark:bg-gray-900 min-h-screen flex flex-col items-center justify-center"><h1 className="font-display text-4xl font-bold text-brand-primary animate-pulse">Precify</h1><p className="mt-4 text-brand-light-text">Carregando seus dados...</p></div>;
 
   return (
     <div className="bg-rose-50 dark:bg-gray-900 min-h-screen text-brand-text dark:text-gray-200 font-sans transition-colors pb-12">
       <div className="container mx-auto px-3 sm:px-6 py-4 sm:py-8">
+        {isOffline && (
+          <div role="alert" className="mb-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-sm flex flex-wrap items-center gap-3">
+            <span className="flex-1 min-w-[200px]">Você está offline — as alterações serão enviadas quando a conexão voltar.</span>
+          </div>
+        )}
+        {cacheNotice && !isOffline && (
+          <div role="note" className="mb-4 p-4 rounded-2xl bg-sky-50 dark:bg-sky-900/30 border border-sky-200 dark:border-sky-800 text-sky-800 dark:text-sky-200 text-sm flex flex-wrap items-center gap-3">
+            <span className="flex-1 min-w-[200px]">{cacheNotice}</span>
+          </div>
+        )}
+        {(hasUnsavedChanges || isSaving) && !saveError && (
+          <div role="status" className="mb-4 p-3 rounded-2xl bg-rose-50 dark:bg-gray-800/80 border border-rose-100 dark:border-gray-700 text-brand-light-text dark:text-gray-300 text-sm">
+            {isSaving ? 'Salvando…' : 'Alterações pendentes — serão salvas automaticamente.'}
+          </div>
+        )}
         {loadError && (
           <div role="alert" className="mb-4 p-4 rounded-2xl bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-200 text-sm flex flex-wrap items-center gap-3">
             <span className="flex-1 min-w-[200px]">{loadError}</span>
-            <button onClick={() => setLoadAttempt((a) => a + 1)} className="px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 transition">Tentar novamente</button>
+            <button onClick={() => setLoadAttempt((a) => a + 1)} className="min-h-11 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 transition">Tentar novamente</button>
           </div>
         )}
         {saveError && (
           <div role="alert" className="mb-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-sm flex flex-wrap items-center gap-3">
             <span className="flex-1 min-w-[200px]">{saveError}</span>
-            <button onClick={() => void retrySaveNow()} className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition">Tentar salvar agora</button>
+            <button onClick={() => void retrySaveNow()} className="min-h-11 px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition">Tentar salvar agora</button>
           </div>
         )}
         {logoutError && (
           <div role="alert" className="mb-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-sm flex flex-wrap items-center gap-3">
             <span className="flex-1 min-w-[200px]">{logoutError}</span>
-            <button onClick={() => setLogoutError(null)} className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition">Fechar</button>
+            <button onClick={() => setLogoutError(null)} className="min-h-11 px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition">Fechar</button>
           </div>
         )}
         <header className="flex justify-between items-center mb-6 flex-wrap gap-3">
@@ -942,7 +1151,9 @@ const App: React.FC = () => {
         <div className="lg:grid lg:grid-cols-12 lg:gap-8 min-w-0 max-w-full">
           {/* Navigation - Horizontal scroll on mobile, vertical sidebar on desktop */}
           <aside className="lg:col-span-2 mb-6 lg:mb-0 min-w-0">
-            <nav className="flex lg:flex-col overflow-x-auto no-scrollbar gap-1.5 sm:gap-2 bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-2 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
+            <nav className="relative flex lg:flex-col overflow-x-auto no-scrollbar gap-1.5 sm:gap-2 bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-2 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
+              {/* R19: fade na borda direita indica que há mais itens rolando (só no mobile, onde o menu rola). */}
+              <span aria-hidden="true" className="pointer-events-none absolute right-0 top-0 h-full w-10 rounded-r-2xl bg-gradient-to-l from-white dark:from-gray-800 to-transparent lg:hidden" />
               <NavItem label="Dashboard" targetPage="dashboard" icon={ChartBarIcon} />
               <NavItem label="Compras & Notas" targetPage="purchases" icon={ReceiptIcon} />
               <NavItem label="Lista de Compras" targetPage="shopping-list" icon={ClipboardListIcon} />

@@ -44,6 +44,15 @@ export const validateImportedPackaging = (parsedData: unknown): string | null =>
   if (!Array.isArray(parsedData)) {
     return 'O arquivo deve conter uma lista de embalagens.';
   }
+  // (R5) Arquivo vazio rejeitado: importar `[]` apagaria a lista inteira após o modal.
+  if (parsedData.length === 0) {
+    return 'Arquivo vazio: o arquivo não contém nenhuma embalagem.';
+  }
+  // (R5) IDs e nomes duplicados dentro do arquivo são rejeitados (nome
+  // normalizado: minúsculas, sem acento, sem espaços nas pontas).
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  const VALID_UNITS = ['un', 'pacote', 'rolo', 'm'];
   for (let i = 0; i < parsedData.length; i++) {
     const item: unknown = parsedData[i];
     const label = `Item ${i + 1}`;
@@ -53,12 +62,18 @@ export const validateImportedPackaging = (parsedData: unknown): string | null =>
     const pkg = item as Partial<Packaging>;
     const nameLabel = isNonEmptyString(pkg.name) ? `"${pkg.name}"` : `(posição ${i + 1})`;
     if (!isNonEmptyString(pkg.id)) return `${label} ${nameLabel}: campo "id" ausente ou inválido.`;
+    if (seenIds.has(pkg.id)) return `${label} ${nameLabel}: campo "id" duplicado no arquivo ("${pkg.id}").`;
+    seenIds.add(pkg.id);
     if (!isNonEmptyString(pkg.name)) return `${label}: campo "name" ausente ou inválido.`;
+    const normalizedName = normalizeSearchText(pkg.name.trim());
+    if (seenNames.has(normalizedName)) return `${label} "${pkg.name}": nome duplicado no arquivo (já existe uma embalagem com esse nome).`;
+    seenNames.add(normalizedName);
     if (!isFiniteNumber(pkg.price)) return `${label} "${pkg.name}": campo "price" ausente ou inválido.`;
     if (pkg.price <= 0) return `${label} "${pkg.name}": campo "price" deve ser maior que zero (valor: ${pkg.price}).`;
     if (!isFiniteNumber(pkg.amount)) return `${label} "${pkg.name}": campo "amount" ausente ou inválido.`;
     if (pkg.amount <= 0) return `${label} "${pkg.name}": campo "amount" deve ser maior que zero (valor: ${pkg.amount}).`;
     if (!isNonEmptyString(pkg.unit)) return `${label} "${pkg.name}": campo "unit" ausente ou inválido.`;
+    if (!VALID_UNITS.includes(pkg.unit)) return `${label} "${pkg.name}": campo "unit" inválido ("${pkg.unit}" — esperado: ${VALID_UNITS.join(', ')}).`;
   }
   return null;
 };
@@ -67,6 +82,9 @@ export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, o
   const [searchTerm, setSearchTerm] = useState('');
   const [packagingIdToDelete, setPackagingIdToDelete] = useState<string | null>(null);
   const [dataToImport, setDataToImport] = useState<Packaging[] | null>(null);
+  // (R3) Erro de importação em banner embutido (padrão Settings: estado local,
+  // sem alert() nativo), dispensável.
+  const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const triggerDelete = (id: string) => {
@@ -137,15 +155,16 @@ export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, o
                 throw new Error(`Formato de arquivo inválido para embalagens. ${validationError}`);
             }
             
+            setImportError(null);
             setDataToImport(parsedData as Packaging[]);
         } catch (error) {
-            alert(`Erro ao importar arquivo: ${error instanceof Error ? error.message : String(error)}`);
+            setImportError(`Erro ao importar arquivo: ${error instanceof Error ? error.message : String(error)}`);
         } finally {
             if(event.target) event.target.value = '';
         }
     };
     reader.onerror = () => {
-         alert("Erro ao ler o arquivo.");
+         setImportError("Erro ao ler o arquivo.");
          if(event.target) event.target.value = '';
     }
     reader.readAsText(file);
@@ -178,6 +197,13 @@ export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, o
               </button>
             </div>
         </div>
+
+        {importError && (
+          <div role="alert" className="bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-xl p-3 flex items-start justify-between gap-3 text-sm text-red-600 dark:text-red-300">
+            <span>{importError}</span>
+            <button type="button" onClick={() => setImportError(null)} aria-label="Fechar aviso de erro" className="flex-shrink-0 min-h-11 min-w-11 flex items-center justify-center rounded-lg hover:bg-red-100 dark:hover:bg-red-900/50 font-bold">×</button>
+          </div>
+        )}
       
       <div className="bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm p-6 rounded-2xl shadow-lg border border-rose-100 dark:border-gray-700">
         <div className="flex justify-between items-center mb-4 flex-wrap gap-4">
@@ -206,14 +232,14 @@ export const PackagingManager: React.FC<PackagingManagerProps> = ({ packaging, o
                       {formatCurrency(pkg.price)} / {pkg.amount} {pkg.unit}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button onClick={() => onDuplicate(pkg)} title="Duplicar" className="text-emerald-500 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300 p-1 rounded-full hover:bg-emerald-100 dark:hover:bg-gray-600 transition-colors">
+                  <div className="flex items-center gap-3">
+                    <button onClick={() => onDuplicate(pkg)} title="Duplicar" className="text-emerald-500 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300 p-1 min-h-11 min-w-11 flex items-center justify-center rounded-full hover:bg-emerald-100 dark:hover:bg-gray-600 transition-colors">
                       <DocumentDuplicateIcon className="w-5 h-5" />
                     </button>
-                    <button onClick={() => onEdit(pkg)} className="text-blue-500 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 p-1 rounded-full hover:bg-blue-100 dark:hover:bg-gray-600 transition-colors">
+                    <button onClick={() => onEdit(pkg)} className="text-blue-500 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 p-1 min-h-11 min-w-11 flex items-center justify-center rounded-full hover:bg-blue-100 dark:hover:bg-gray-600 transition-colors">
                       <PencilIcon className="w-5 h-5" />
                     </button>
-                    <button onClick={() => triggerDelete(pkg.id)} className="text-rose-400 hover:text-brand-primary dark:text-gray-400 dark:hover:text-rose-400 p-1 rounded-full hover:bg-rose-100 dark:hover:bg-gray-600 transition-colors">
+                    <button onClick={() => triggerDelete(pkg.id)} className="text-rose-400 hover:text-brand-primary dark:text-gray-400 dark:hover:text-rose-400 p-1 min-h-11 min-w-11 flex items-center justify-center rounded-full hover:bg-rose-100 dark:hover:bg-gray-600 transition-colors">
                       <TrashIcon className="w-5 h-5" />
                     </button>
                   </div>

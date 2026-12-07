@@ -42,6 +42,25 @@ export const validateIngredientFormInput = (formData: IngredientFormData): strin
     return null;
 };
 
+/** Normaliza um nome para comparação de duplicatas (minúsculas, sem acento, trim). */
+export const normalizeIngredientName = (name: string): string =>
+    name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+
+/** Indica se já existe outro ingrediente com o mesmo nome normalizado. */
+export const isDuplicateIngredientName = (
+    name: string,
+    existingNames: string[] = [],
+    currentName?: string | null
+): boolean => {
+    const normalized = normalizeIngredientName(name);
+    if (!normalized) return false;
+    return existingNames.some(
+        (existing) =>
+            normalizeIngredientName(existing) === normalized &&
+            (currentName == null || normalizeIngredientName(currentName) !== normalized)
+    );
+};
+
 /** (L3) Indica se a data da compra está no futuro (comparação de datas ISO `YYYY-MM-DD`). */
 export const isFuturePurchaseDate = (date: string, today: string = getTodaysDateString()): boolean =>
     date > today;
@@ -51,9 +70,13 @@ interface IngredientFormProps {
     onCancel: () => void;
     ingredientToEdit?: Ingredient | null;
     mode: 'create' | 'edit' | 'addPurchase';
+    /** Nomes dos ingredientes já cadastrados (para rejeitar duplicata). */
+    existingNames?: string[];
 }
 
-export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel, ingredientToEdit, mode }) => {
+export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel, ingredientToEdit, mode, existingNames = [] }) => {
+    const [formError, setFormError] = useState<string | null>(null);
+    const [confirmingFutureDate, setConfirmingFutureDate] = useState(false);
     const [formData, setFormData] = useState<IngredientFormData>({
         name: '',
         ...emptyPurchaseData
@@ -94,6 +117,9 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
                 return;
             }
         }
+        // Nova edição invalida a confirmação de data futura e o erro exibido.
+        if (name === 'purchaseDate') setConfirmingFutureDate(false);
+        setFormError(null);
         setFormData(prev => ({ ...prev, [name]: value }));
     };
 
@@ -103,12 +129,22 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
         const trimmedName = formData.name.trim();
         const validationError = validateIngredientFormInput(formData);
         if (validationError) {
-            alert(validationError);
+            setFormError(validationError);
             return;
         }
 
-        // (L3) Data futura: apenas avisar, sem bloquear — a usuária confirma se quiser continuar.
-        if (isFuturePurchaseDate(formData.purchaseDate) && !window.confirm("A data da compra está no futuro. Deseja salvar mesmo assim?")) {
+        // Duplicata de nome (create/edit): outro ingrediente com o mesmo nome
+        // normalizado não pode ser salvo; o ingrediente em edição é excluído
+        // da comparação. No modo addPurchase o nome não é editável.
+        if (mode !== 'addPurchase' && isDuplicateIngredientName(trimmedName, existingNames, mode === 'edit' ? ingredientToEdit?.name : null)) {
+            setFormError('Já existe um ingrediente com esse nome.');
+            return;
+        }
+
+        // (L3) Data futura: apenas avisar, sem bloquear — a usuária confirma
+        // no bloco embutido do formulário; só o 2º envio prossegue.
+        if (isFuturePurchaseDate(formData.purchaseDate) && !confirmingFutureDate) {
+            setConfirmingFutureDate(true);
             return;
         }
 
@@ -151,18 +187,24 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
             const history = ingredientToEdit.history ?? [];
             const sortedHistory = [...history].sort((a,b) => new Date(b.date).getTime() - new Date(a.date).getTime());
             const latestPurchaseId = sortedHistory.length > 0 ? sortedHistory[0].id : null;
-            
-            if (!latestPurchaseId) {
-                alert("Erro: não foi possível encontrar a compra mais recente para editar.");
-                return;
-            }
 
-            const updatedHistory = history.map(p =>
-                p.id === latestPurchaseId ? { ...p, ...purchaseDataFromForm } : p
-            );
-            
             const ingredientShell = { ...ingredientToEdit, name: trimmedName };
-            onSave(updateIngredientFromHistory(ingredientShell, updatedHistory));
+
+            if (!latestPurchaseId) {
+                // Sem compra mais recente: não bloquear — criar a primeira
+                // compra a partir dos dados do formulário (mesmo caminho do
+                // modo addPurchase) e salvar o ingrediente com ela.
+                const newPurchase: Purchase = {
+                    id: new Date().toISOString() + Math.random(),
+                    ...purchaseDataFromForm,
+                };
+                onSave(updateIngredientFromHistory(ingredientShell, [newPurchase]));
+            } else {
+                const updatedHistory = history.map(p =>
+                    p.id === latestPurchaseId ? { ...p, ...purchaseDataFromForm } : p
+                );
+                onSave(updateIngredientFromHistory(ingredientShell, updatedHistory));
+            }
 
         } else if (mode === 'addPurchase' && ingredientToEdit) {
             const newPurchase: Purchase = {
@@ -219,15 +261,35 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
                         {titles[mode]}
                     </h1>
                     <div className="flex gap-2">
-                        <button type="button" onClick={onCancel} className="bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-bold py-2 px-4 rounded-lg shadow-md transition-transform transform hover:scale-105">
+                        <button type="button" onClick={onCancel} className="min-h-11 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-bold py-2 px-4 rounded-lg shadow-md transition-transform transform hover:scale-105">
                             Cancelar
                         </button>
-                        <button type="submit" className="flex items-center justify-center gap-2 bg-brand-primary hover:bg-rose-700 text-white font-bold py-2 px-4 rounded-lg shadow-md transition-transform transform hover:scale-105">
+                        <button type="submit" className="min-h-11 flex items-center justify-center gap-2 bg-brand-primary hover:bg-rose-700 text-white font-bold py-2 px-4 rounded-lg shadow-md transition-transform transform hover:scale-105">
                             <ButtonIcon className="w-5 h-5" />
                             <span>{buttonLabels[mode]}</span>
                         </button>
                     </div>
                 </div>
+
+                {formError && (
+                    <div role="alert" className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/50 rounded-lg p-4 mb-6">
+                        <p className="text-red-700 dark:text-red-300 font-semibold">{formError}</p>
+                    </div>
+                )}
+
+                {confirmingFutureDate && (
+                    <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-lg p-4 mb-6">
+                        <p className="text-amber-800 dark:text-amber-200 font-semibold">A data da compra está no futuro. Deseja salvar mesmo assim?</p>
+                        <div className="flex gap-2 mt-3">
+                            <button type="submit" className="min-h-11 bg-amber-600 hover:bg-amber-700 text-white font-bold py-2 px-4 rounded-lg shadow-md transition">
+                                Salvar mesmo assim
+                            </button>
+                            <button type="button" onClick={() => setConfirmingFutureDate(false)} className="min-h-11 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-bold py-2 px-4 rounded-lg shadow-md transition">
+                                Voltar
+                            </button>
+                        </div>
+                    </div>
+                )}
 
                 {mode === 'addPurchase' && ingredientToEdit && (
                   <div className="bg-rose-50 dark:bg-gray-700/50 p-4 rounded-lg mb-6 border border-rose-200 dark:border-gray-600">
@@ -255,29 +317,29 @@ export const IngredientForm: React.FC<IngredientFormProps> = ({ onSave, onCancel
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
                         <div className="lg:col-span-2">
                             <label htmlFor="name" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Nome do Ingrediente</label>
-                            <input type="text" name="name" id="name" value={formData.name} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary disabled:bg-gray-100 dark:disabled:bg-gray-600" placeholder="Farinha de Trigo" required disabled={mode === 'addPurchase'} />
+                            <input type="text" name="name" id="name" value={formData.name} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 text-base bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary disabled:bg-gray-100 dark:disabled:bg-gray-600" placeholder="Farinha de Trigo" required disabled={mode === 'addPurchase'} />
                         </div>
                          <div>
                             <label htmlFor="purchaseDate" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Data da Compra</label>
-                            <input type="date" name="purchaseDate" id="purchaseDate" value={formData.purchaseDate || ''} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" required />
+                            <input type="date" name="purchaseDate" id="purchaseDate" value={formData.purchaseDate || ''} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 text-base bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" required />
                         </div>
                         <div>
                             <label htmlFor="supplier" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Fornecedor (Opcional)</label>
-                            <input type="text" name="supplier" id="supplier" value={formData.supplier || ''} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" placeholder="Mercado local"/>
+                            <input type="text" name="supplier" id="supplier" value={formData.supplier || ''} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 text-base bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" placeholder="Mercado local"/>
                         </div>
                         <div className="lg:col-span-4 grid grid-cols-1 sm:grid-cols-3 gap-6">
                             <div>
                                 <label htmlFor="packagePrice" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Preço Embalagem (R$)</label>
-                                <input type="text" inputMode="decimal" name="packagePrice" id="packagePrice" value={formData.packagePrice} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" placeholder="5,00" required />
+                                <input type="text" inputMode="decimal" name="packagePrice" id="packagePrice" value={formData.packagePrice} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 text-base bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" placeholder="5,00" required />
                             </div>
                             <div className="flex items-end gap-2">
                                 <div className="flex-grow">
                                     <label htmlFor="packageAmount" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Qtd. Embalagem</label>
-                                    <input type="text" inputMode="decimal" name="packageAmount" id="packageAmount" value={formData.packageAmount} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" placeholder="1000" required />
+                                    <input type="text" inputMode="decimal" name="packageAmount" id="packageAmount" value={formData.packageAmount} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 text-base bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary" placeholder="1000" required />
                                 </div>
                                 <div>
                                     <label htmlFor="unit" className="block text-sm font-medium text-brand-light-text dark:text-gray-400">Unid.</label>
-                                    <select name="unit" id="unit" value={formData.unit} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary pr-8">
+                                    <select name="unit" id="unit" value={formData.unit} onChange={handleInputChange} className="mt-1 block w-full px-3 py-2 text-base bg-white dark:bg-gray-700 dark:text-gray-200 border border-rose-200 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-brand-secondary focus:border-brand-secondary pr-8">
                                         <option value="g">g</option>
                                         <option value="kg">kg</option>
                                         <option value="ml">ml</option>

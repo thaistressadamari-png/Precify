@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
+import { safeParseFloat } from '../components/utils';
 
 let aiClient: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI {
@@ -31,12 +32,37 @@ export const SEFAZ_FETCH_TIMEOUT_MS = 15000;
 /** Únicos domínios aceitos na consulta de NFC-e (L25 — proteção contra SSRF). */
 const SEFAZ_ALLOWED_HOSTS = new Set(['nfce.fazenda.sp.gov.br', 'www.nfce.fazenda.sp.gov.br']);
 
-/** Aceita só URLs http(s) do portal da SEFAZ-SP (com ou sem `www`). */
+/** Aceita só URLs https do portal da SEFAZ-SP (com ou sem `www`). */
 export function isAllowedSefazUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.protocol !== 'https:') return false;
     return SEFAZ_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export const EMPTY_HASH_ERROR =
+  'A URL do QR code está incompleta: o código da NFC-e (hash) está vazio. Confira o QR code ou copie o link direto da página da SEFAZ.';
+
+/**
+ * Rejeição antecipada de URL com hash vazio (rodada 3, BAIXO): a SEFAZ
+ * rejeita a consulta quando o parâmetro `p` (chave/hash da NFC-e) vem
+ * vazio — ex.: `...ConsultaQRCode.aspx?p=` — ou quando a URL termina
+ * num fragmento `#` vazio. Rejeitar antes do fetch poupa a requisição
+ * e a chamada de IA do fallback.
+ */
+export function hasEmptySefazHash(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.searchParams.has('p')) {
+      const p = parsed.searchParams.get('p');
+      if (p === null || p.trim() === '') return true;
+    }
+    // Fragmento vazio: a URL termina em `#` sem nada depois.
+    if (rawUrl.includes('#') && parsed.hash === '') return true;
+    return false;
   } catch {
     return false;
   }
@@ -103,17 +129,17 @@ export function guessCategory(name: string): 'ingredient' | 'packaging' | 'equip
 function guessPackageSpecs(rawName: string, unit: string, quantity: number, unitPrice: number, totalPrice: number) {
   const lower = rawName.toLowerCase();
   const gMatch = lower.match(/(\d+[\d.,]*)\s*(?:g|gr|gramas)\b/);
-  if (gMatch) return { amount: parseFloat(gMatch[1].replace(',', '.')), unit: 'g' };
+  if (gMatch) return { amount: safeParseFloat(gMatch[1]), unit: 'g' };
   const kgMatch = lower.match(/(\d+[\d.,]*)\s*(?:kg|quilos)\b/);
-  if (kgMatch) return { amount: parseFloat(kgMatch[1].replace(',', '.')) * 1000, unit: 'g' };
+  if (kgMatch) return { amount: safeParseFloat(kgMatch[1]) * 1000, unit: 'g' };
   const mlMatch = lower.match(/(\d+[\d.,]*)\s*(?:ml|mls)\b/);
-  if (mlMatch) return { amount: parseFloat(mlMatch[1].replace(',', '.')), unit: 'ml' };
+  if (mlMatch) return { amount: safeParseFloat(mlMatch[1]), unit: 'ml' };
   const lMatch = lower.match(/(\d+[\d.,]*)\s*(?:l|litros?)\b/);
-  if (lMatch) return { amount: parseFloat(lMatch[1].replace(',', '.')) * 1000, unit: 'ml' };
+  if (lMatch) return { amount: safeParseFloat(lMatch[1]) * 1000, unit: 'ml' };
   const mMatch = lower.match(/(\d+[\d.,]*)\s*(?:m|metros)\b/);
-  if (mMatch) return { amount: parseFloat(mMatch[1].replace(',', '.')), unit: 'm' };
+  if (mMatch) return { amount: safeParseFloat(mMatch[1]), unit: 'm' };
   const undMatch = lower.match(/(\d+[\d.,]*)\s*(?:und|un|unid)\b/);
-  if (undMatch) return { amount: parseFloat(undMatch[1].replace(',', '.')), unit: 'un' };
+  if (undMatch) return { amount: safeParseFloat(undMatch[1]), unit: 'un' };
   return { amount: 1, unit: unit.toLowerCase() === 'kg' ? 'kg' : 'un' };
 }
 
@@ -202,7 +228,7 @@ export function parseNfceHtml(html: string, url: string): ParsedNfceHtml {
     html.match(/<span[^>]*class=["']?totalNumb txtMax["']?[^>]*>([^<]+)<\/span>/i) ||
     html.match(/(?:Valor\s+a\s+pagar|Valor\s+Total)\s*R?\$?:?\s*([\d.,]+)/i);
   if (totalMatch) {
-    totalAmount = parseFloat(totalMatch[1].replace(',', '.'));
+    totalAmount = safeParseFloat(totalMatch[1]);
   }
 
   const items: any[] = [];
@@ -218,16 +244,16 @@ export function parseNfceHtml(html: string, url: string): ParsedNfceHtml {
     const code = codeMatch ? codeMatch[1].trim() : '';
 
     const qtdMatch = rowHtml.match(/<span[^>]*class=["']?Rqtd["']?[^>]*>[\s\S]*?Qtde\.:?(?:<\/strong>)?\s*([\d.,]+)<\/span>/i);
-    const quantity = qtdMatch ? parseFloat(qtdMatch[1].replace(',', '.')) : 1;
+    const quantity = qtdMatch ? safeParseFloat(qtdMatch[1]) : 1;
 
     const unMatch = rowHtml.match(/<span[^>]*class=["']?RUN["']?[^>]*>[\s\S]*?UN:?\s*([^<]+)<\/span>/i);
     const unit = unMatch ? unMatch[1].trim() : 'UN';
 
     const vlUnitMatch = rowHtml.match(/<span[^>]*class=["']?RvlUnit["']?[^>]*>[\s\S]*?Vl\.\s*Unit\.:?[\s\S]*?([0-9.,]+)<\/span>/i);
-    const unitPrice = vlUnitMatch ? parseFloat(vlUnitMatch[1].replace(',', '.')) : 0;
+    const unitPrice = vlUnitMatch ? safeParseFloat(vlUnitMatch[1]) : 0;
 
     const vlTotMatch = rowHtml.match(/<span[^>]*class=["']?valor["']?[^>]*>([^<]+)<\/span>/i);
-    const totalPrice = vlTotMatch ? parseFloat(vlTotMatch[1].replace(',', '.')) : quantity * unitPrice;
+    const totalPrice = vlTotMatch ? safeParseFloat(vlTotMatch[1]) : quantity * unitPrice;
 
     const category = guessCategory(rawName);
     const specs = guessPackageSpecs(rawName, unit, quantity, unitPrice, totalPrice);
@@ -246,6 +272,107 @@ export function parseNfceHtml(html: string, url: string): ParsedNfceHtml {
   }
 
   return { supplier, cnpj, date, accessKey, nfcNumber, series, totalAmount, items };
+}
+
+export interface ValidatedGeminiNfceItem {
+  rawName: string;
+  code: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+  totalPrice: number;
+  category: 'ingredient' | 'packaging' | 'equipment';
+  suggestedPackageAmount?: number;
+  suggestedUnit?: string;
+}
+
+export interface ValidatedGeminiNfce {
+  supplier: string;
+  cnpj: string;
+  date: string;
+  accessKey: string;
+  nfcNumber: string;
+  series: string;
+  totalAmount: number;
+  items: ValidatedGeminiNfceItem[];
+}
+
+/** Número finito ou null (string sem dígito não vira 0 em silêncio). */
+function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && /[0-9]/.test(value)) {
+    const n = safeParseFloat(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function toOptionalString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * Valida o JSON do fallback Gemini (rodada 3, R7 — MÉDIO): a IA pode
+ * devolver lixo (item sem nome, quantidade 0/negativa, preços negativos,
+ * total negativo, `items` que nem é lista) e o prompt nem pede pagamento
+ * — `paymentMethod` vindo da IA é descartado (nunca inventar pagamento;
+ * o objeto devolvido nem tem o campo). Retorna o objeto sanitizado ou
+ * null quando inválido; nesse caso o handler trata como falha do fallback
+ * (200 com items: [] e aviso), sem devolver o lixo ao cliente.
+ */
+export function validateGeminiNfceResult(data: unknown): ValidatedGeminiNfce | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const d = data as Record<string, unknown>;
+  if (!Array.isArray(d.items) || d.items.length === 0) return null;
+  const totalAmount = toFiniteNumber(d.totalAmount);
+  if (totalAmount === null || totalAmount < 0) return null;
+
+  const items: ValidatedGeminiNfceItem[] = [];
+  for (const raw of d.items) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const it = raw as Record<string, unknown>;
+    const rawName = toOptionalString(it.rawName);
+    if (!rawName) return null;
+    const quantity = toFiniteNumber(it.quantity);
+    if (quantity === null || quantity <= 0) return null;
+    const unitPrice = toFiniteNumber(it.unitPrice);
+    if (unitPrice === null || unitPrice < 0) return null;
+    const totalPrice = toFiniteNumber(it.totalPrice);
+    if (totalPrice === null || totalPrice < 0) return null;
+    const category =
+      it.category === 'packaging' || it.category === 'equipment'
+        ? it.category
+        : it.category === 'ingredient'
+          ? 'ingredient'
+          : guessCategory(rawName);
+    const item: ValidatedGeminiNfceItem = {
+      rawName,
+      code: toOptionalString(it.code),
+      quantity,
+      unit: toOptionalString(it.unit) || 'UN',
+      unitPrice,
+      totalPrice,
+      category
+    };
+    const suggestedPackageAmount = toFiniteNumber(it.suggestedPackageAmount);
+    if (suggestedPackageAmount !== null && suggestedPackageAmount > 0) {
+      item.suggestedPackageAmount = suggestedPackageAmount;
+    }
+    const suggestedUnit = toOptionalString(it.suggestedUnit);
+    if (suggestedUnit) item.suggestedUnit = suggestedUnit;
+    items.push(item);
+  }
+
+  return {
+    supplier: toOptionalString(d.supplier),
+    cnpj: toOptionalString(d.cnpj),
+    date: toOptionalString(d.date),
+    accessKey: toOptionalString(d.accessKey),
+    nfcNumber: toOptionalString(d.nfcNumber),
+    series: toOptionalString(d.series),
+    totalAmount,
+    items
+  };
 }
 
 export const CAPTCHA_WARNING =
@@ -269,6 +396,13 @@ export default async function handler(req: Request, res: Response) {
     if (!url || typeof url !== 'string' || !isAllowedSefazUrl(url)) {
       console.warn('⚠️ [SEFAZ API] URL inválida rejeitada:', url);
       return res.status(400).json({ error: 'URL do cupom fiscal inválida. Só são aceitas consultas do portal nfce.fazenda.sp.gov.br.' });
+    }
+
+    // Rodada 3, BAIXO: URL com hash vazio — a SEFAZ rejeita; sem fetch
+    // nem chamada ao Gemini.
+    if (hasEmptySefazHash(url)) {
+      console.warn('⚠️ [SEFAZ API] URL com hash vazio rejeitada:', url);
+      return res.status(400).json({ error: EMPTY_HASH_ERROR });
     }
 
     console.log('🌐 [SEFAZ API] Fazendo requisição HTTP para o portal da SEFAZ...');
@@ -372,7 +506,6 @@ ${cleanText}`;
               nfcNumber: { type: Type.STRING },
               series: { type: Type.STRING },
               totalAmount: { type: Type.NUMBER },
-              paymentMethod: { type: Type.STRING },
               items: {
                 type: Type.ARRAY,
                 items: {
@@ -399,15 +532,19 @@ ${cleanText}`;
 
       if (aiResponse.text) {
         const parsedJson = JSON.parse(aiResponse.text);
-        console.log(`✅ [SEFAZ API] Sucesso via Gemini AI! ${parsedJson.items?.length || 0} itens extraídos.`);
-        if (parsedJson.items && parsedJson.items.length > 0) {
+        // Rodada 3, R7 (MÉDIO): validar antes de devolver — JSON inválido
+        // ou com pagamento inventado é descartado, não devolvido.
+        const validated = validateGeminiNfceResult(parsedJson);
+        if (validated) {
+          console.log(`✅ [SEFAZ API] Sucesso via Gemini AI! ${validated.items.length} itens extraídos.`);
           return res.json({
-            ...parsedJson,
-            accessKey: parsedJson.accessKey || accessKey,
-            cnpj: parsedJson.cnpj || cnpj,
-            supplier: parsedJson.supplier || supplier
+            ...validated,
+            accessKey: validated.accessKey || accessKey,
+            cnpj: validated.cnpj || cnpj,
+            supplier: validated.supplier || supplier
           });
         }
+        console.warn('⚠️ [SEFAZ API] Resposta do Gemini inválida — descartada; devolvendo lista vazia com aviso.');
       }
     } catch (aiErr) {
       console.warn('⚠️ [SEFAZ API] Falha na chamada Gemini AI:', aiErr);

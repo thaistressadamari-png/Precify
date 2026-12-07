@@ -14,6 +14,8 @@ interface IngredientDetailsProps {
   onDelete: (ingredientId: string) => void;
   onDeletePurchase: (ingredientId: string, purchaseId: string) => void;
   onClose: () => void;
+  /** Receitas que usam o ingrediente (para o aviso de exclusão). */
+  findRecipesUsing?: (itemId: string) => string[];
 }
 
 type Period = '30d' | '6m' | '1y' | 'all';
@@ -133,9 +135,17 @@ const LineChart: React.FC<{ data: { date: Date; price: number }[] }> = ({ data }
     );
 };
 
-export const IngredientDetails: React.FC<IngredientDetailsProps> = ({ ingredient, onEdit, onDelete, onClose, onDeletePurchase }) => {
+export const IngredientDetails: React.FC<IngredientDetailsProps> = ({ ingredient, onEdit, onDelete, onClose, onDeletePurchase, findRecipesUsing }) => {
     const [period, setPeriod] = useState<Period>('all');
     const [purchaseToDelete, setPurchaseToDelete] = useState<Purchase | null>(null);
+    const [confirmingDeleteIngredient, setConfirmingDeleteIngredient] = useState(false);
+
+    // Receitas que usam o ingrediente (para o aviso na confirmação de
+    // exclusão); sem a prop, a confirmação aparece sem a lista.
+    const recipesUsingIngredient = useMemo(
+        () => (findRecipesUsing ? findRecipesUsing(ingredient.id) : []),
+        [findRecipesUsing, ingredient.id]
+    );
 
     const sortedHistory = useMemo(() => {
         if (!ingredient.history) return [];
@@ -163,7 +173,7 @@ export const IngredientDetails: React.FC<IngredientDetailsProps> = ({ ingredient
         const now = new Date();
         const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
-        const filteredHistory = ingredient.history.filter(p => {
+        const filteredHistory = (ingredient.history || []).filter(p => {
             if (period === 'all') return true;
             
             const [year, month, day] = p.date.split('-').map(Number);
@@ -212,6 +222,15 @@ export const IngredientDetails: React.FC<IngredientDetailsProps> = ({ ingredient
         setPurchaseToDelete(null);
       }
     };
+
+    const confirmIngredientDelete = () => {
+      setConfirmingDeleteIngredient(false);
+      onDelete(ingredient.id);
+    };
+
+    const ingredientDeleteMessage = recipesUsingIngredient.length > 0
+      ? `Tem certeza que deseja excluir "${ingredient.name}"? Esta ação não pode ser desfeita. Este ingrediente é usado nas seguintes receitas: ${recipesUsingIngredient.join(', ')}.`
+      : `Tem certeza que deseja excluir "${ingredient.name}"? Esta ação não pode ser desfeita.`;
     
   return (
     <>
@@ -225,7 +244,7 @@ export const IngredientDetails: React.FC<IngredientDetailsProps> = ({ ingredient
           <button onClick={() => onEdit(ingredient)} className="flex items-center gap-2 bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-lg shadow-md transition-transform transform hover:scale-105">
             <PencilIcon className="w-5 h-5"/> Nova Compra
           </button>
-          <button onClick={() => onDelete(ingredient.id)} className="flex items-center gap-2 bg-brand-primary hover:bg-rose-700 text-white font-bold py-2 px-4 rounded-lg shadow-md transition-transform transform hover:scale-105">
+          <button onClick={() => setConfirmingDeleteIngredient(true)} className="flex items-center gap-2 bg-brand-primary hover:bg-rose-700 text-white font-bold py-2 px-4 rounded-lg shadow-md transition-transform transform hover:scale-105">
             <TrashIcon className="w-5 h-5"/> Excluir
           </button>
         </div>
@@ -327,6 +346,14 @@ export const IngredientDetails: React.FC<IngredientDetailsProps> = ({ ingredient
         message={`Tem certeza que deseja excluir esta compra de ${purchaseToDelete?.date ? new Date(purchaseToDelete.date).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : ''}? Esta ação não pode ser desfeita.`}
         onConfirm={confirmPurchaseDelete}
         onCancel={() => setPurchaseToDelete(null)}
+    />
+    <ConfirmModal
+        isOpen={confirmingDeleteIngredient}
+        title="Excluir Ingrediente"
+        message={ingredientDeleteMessage}
+        confirmText="Excluir Ingrediente"
+        onConfirm={confirmIngredientDelete}
+        onCancel={() => setConfirmingDeleteIngredient(false)}
     />
     </>
   );

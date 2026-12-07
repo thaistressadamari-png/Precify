@@ -33,6 +33,17 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
   const [scannedCodeFeedback, setScannedCodeFeedback] = useState<string | null>(null);
   const [manualAccessKey, setManualAccessKey] = useState('');
   const [pastedText, setPastedText] = useState('');
+  // Erros/avisos embutidos no modal (sem alert()/confirm() nativos).
+  const [manualKeyError, setManualKeyError] = useState<string | null>(null);
+  const [pasteTextError, setPasteTextError] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  // Confirmação embutida do caminho por chave (SP sem hash do QR ou UF ≠ SP):
+  // 1º clique em "Continuar com a Chave" mostra o aviso; só o 2º prossegue.
+  const [keyConfirm, setKeyConfirm] = useState<{ clean: string; message: string; useSpUrl: boolean } | null>(null);
+  // Confirmação embutida da leitura por IA quando o QR não é legível na foto.
+  const [aiPendingFile, setAiPendingFile] = useState<File | null>(null);
+  // Indicador de carregamento enquanto o QR da foto está sendo processado.
+  const [isReadingQr, setIsReadingQr] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -241,6 +252,14 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
       qrFoundRef.current = false;
       zxingBusyRef.current = false;
       lastZxingAttemptRef.current = 0;
+      // A chave digitada nunca é reaproveitada: ao abrir o modal, limpar
+      // o campo e qualquer erro/confirmação pendente do caminho por chave.
+      setManualAccessKey('');
+      setManualKeyError(null);
+      setKeyConfirm(null);
+      setPasteTextError(null);
+      setPhotoError(null);
+      setAiPendingFile(null);
       if (mode === 'qrcode') {
         startCamera(selectedDeviceId || undefined);
       } else {
@@ -276,41 +295,52 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
   const handleScanFromImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setPhotoError(null);
+    setAiPendingFile(null);
     try {
       console.log('🖼️ [CAMERA MODAL] Processando imagem de QR Code enviada por arquivo...');
+      setIsReadingQr(true);
       const qrData = await scanQrFromImage(file);
       if (qrData) {
         console.log('✅ [CAMERA MODAL] QR Code decodificado da foto do arquivo:', qrData);
         stopStream();
         onScanSuccess(qrData);
       } else if (onCapturePhoto) {
-        // If not a QR code, prompt user to read photo with AI
-        const proceedWithAi = confirm('Não foi possível ler o QR code diretamente na foto. Deseja que a Inteligência Artificial leia todos os dados e itens do cupom nesta foto?');
-        if (proceedWithAi) {
-          console.log('🤖 [CAMERA MODAL] Usuário optou por processar foto via IA...');
-          const compressed = await compressImageForOcr(file, 1600, 0.82);
-          stopStream();
-          onCapturePhoto(compressed);
-        }
+        // QR ilegível: oferecer a leitura por IA com confirmação embutida
+        // no modal (sem confirm() nativo).
+        setAiPendingFile(file);
       } else {
         console.warn('⚠️ [CAMERA MODAL] Nenhum QR code detectado na imagem enviada.');
-        alert('Nenhum QR Code legível foi detectado na imagem selecionada. Tente com outra foto mais nítida.');
+        setPhotoError('Nenhum QR Code legível foi detectado na imagem selecionada. Tente com outra foto mais nítida.');
       }
     } catch (err) {
       console.error('❌ [CAMERA MODAL] Erro ao processar imagem:', err);
-      alert('Erro ao processar imagem.');
+      setPhotoError('Erro ao processar imagem.');
     } finally {
+      setIsReadingQr(false);
       if (fileUploadInputRef.current) fileUploadInputRef.current.value = '';
     }
+  };
+
+  // 2º clique da confirmação embutida: enviar a foto para leitura por IA.
+  const handleConfirmAiRead = async () => {
+    if (!aiPendingFile || !onCapturePhoto) return;
+    const file = aiPendingFile;
+    setAiPendingFile(null);
+    console.log('🤖 [CAMERA MODAL] Usuário optou por processar foto via IA...');
+    const compressed = await compressImageForOcr(file, 1600, 0.82);
+    stopStream();
+    onCapturePhoto(compressed);
   };
 
   // Paste text submission (from SEFAZ portal or text)
   const handleSubmitPastedText = (e: React.FormEvent) => {
     e.preventDefault();
     if (!pastedText.trim()) {
-      alert('Cole o texto copiado da consulta do cupom fiscal ou da SEFAZ.');
+      setPasteTextError('Cole o texto copiado da consulta do cupom fiscal ou da SEFAZ.');
       return;
     }
+    setPasteTextError(null);
     console.log('📋 [CAMERA MODAL] Processando texto colado do cupom/SEFAZ...');
     const parsed = parseNfceTextContent(pastedText);
     console.log('📋 [CAMERA MODAL] Itens extraídos do texto colado:', parsed);
@@ -327,6 +357,8 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
     e.preventDefault();
     const inputVal = manualAccessKey.trim();
     console.log('⌨️ [CAMERA MODAL] Entrada manual submetida:', inputVal);
+    setManualKeyError(null);
+    setKeyConfirm(null);
 
     if (inputVal.startsWith('http://') || inputVal.startsWith('https://')) {
       console.log('🔗 [CAMERA MODAL] URL completa detectada na aba Chave:', inputVal);
@@ -336,43 +368,64 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
     }
 
     const clean = inputVal.replace(/[\s.-]/g, '');
-    if (clean.length < 20) {
-      alert('Por favor, informe a Chave de Acesso da nota fiscal (44 números) ou o link completo do QR Code.');
+
+    // Caractere inválido (letra, símbolo) ≠ dígito verificador inválido:
+    // mensagens distintas para cada caso.
+    if (/[^0-9]/.test(clean)) {
+      setManualKeyError('A chave só pode ter números — remova letras e símbolos e confira os 44 dígitos.');
+      return;
+    }
+
+    // Portão de tamanho: só URL ou 44 dígitos passam; entrada com outro
+    // tamanho (20–43 ou 45+) é barrada aqui em vez de abrir revisão vazia.
+    if (clean.length !== 44) {
+      setManualKeyError('Chave incompleta — confira os 44 dígitos.');
       return;
     }
 
     // M12: chave de 44 dígitos é validada pelo dígito verificador (mod-11)
     // antes de seguir; chave de outro estado não tem URL automática — só a
     // de SP (35) monta o link direto da SEFAZ-SP.
-    if (clean.length === 44) {
-      if (!validateAccessKeyMod11(clean)) {
-        alert('Chave inválida: o dígito verificador (último número) não confere com os outros 43. Confira a chave digitada — pode haver um número trocado.');
-        return;
-      }
-      const ufCode = getAccessKeyUfCode(clean);
-      if (ufCode && ufCode !== '35') {
-        const ufName = ACCESS_KEY_UF_NAMES[ufCode] || `UF ${ufCode}`;
-        alert(
-          `Atenção: esta chave é de ${ufName}, não de São Paulo. A consulta automática por link só funciona para notas de SP — para esta nota, abra a consulta da SEFAZ do seu estado no navegador e use a opção "Colar Texto" com o texto copiado de lá.`
-        );
-        stopStream();
-        onScanSuccess(clean);
-        return;
-      }
+    const ufCode = getAccessKeyUfCode(clean);
+    if (!ufCode || !ACCESS_KEY_UF_NAMES[ufCode]) {
+      setManualKeyError('UF inválida na chave — confira os dois primeiros dígitos.');
+      return;
+    }
+    if (!validateAccessKeyMod11(clean)) {
+      setManualKeyError('Dígito verificador não confere — pode haver um número trocado.');
+      return;
     }
 
+    if (ufCode !== '35') {
+      const ufName = ACCESS_KEY_UF_NAMES[ufCode] || `UF ${ufCode}`;
+      // Confirmação embutida (sem alert nativo): avisa e só prossegue no
+      // 2º clique.
+      setKeyConfirm({
+        clean,
+        useSpUrl: false,
+        message: `Atenção: esta chave é de ${ufName}, não de São Paulo. A consulta automática por link só funciona para notas de SP — para esta nota, abra a consulta da SEFAZ do seu estado no navegador e use a opção "Colar Texto" com o texto copiado de lá.`,
+      });
+      return;
+    }
+
+    // SP (35): a chave digitada NÃO traz o código do QR (hash) — só o QR
+    // impresso no cupom tem. Sem ele a URL gerada fica
+    // `...?p=<chave>|2|1|1|` (hash vazio) e a SEFAZ rejeita a consulta.
+    // Confirmação embutida no padrão do PR #7: só o 2º clique prossegue.
+    setKeyConfirm({
+      clean,
+      useSpUrl: true,
+      message: 'Esta chave não inclui o código do QR (o hash que só existe no QR Code impresso no cupom). Sem ele, a SEFAZ costuma rejeitar a consulta automática por esta chave. Prefira a aba "Colar Texto" (cole o texto da consulta da SEFAZ) ou fotografe o cupom. Deseja tentar a consulta por esta chave mesmo assim?',
+    });
+  };
+
+  // 2º clique da confirmação embutida do caminho por chave.
+  const handleConfirmKeyProceed = () => {
+    if (!keyConfirm) return;
+    const { clean, useSpUrl } = keyConfirm;
+    setKeyConfirm(null);
     stopStream();
-    // If it's a 44 digit key, construct the SP QR Code query URL for direct extraction
-    if (clean.length === 44 && clean.startsWith('35')) {
-      // M12 parcial (rodada 2): a chave digitada NÃO traz o código do QR
-      // (hash) — só o QR impresso no cupom tem. Sem ele a URL gerada fica
-      // `...?p=<chave>|2|1|1|` (hash vazio) e a SEFAZ rejeita a consulta.
-      // Avisar ANTES de tentar, para a usuária preferir "Colar Texto" ou
-      // a foto do cupom em vez de descobrir só após a falha.
-      const proceedWithoutQrHash = confirm(
-        'Esta chave não inclui o código do QR (o hash que só existe no QR Code impresso no cupom).\n\nSem ele, a SEFAZ costuma rejeitar a consulta automática por esta chave.\n\nPrefira a aba "Colar Texto" (cole o texto da consulta da SEFAZ) ou fotografe o cupom.\n\nDeseja tentar a consulta por esta chave mesmo assim?'
-      );
-      if (!proceedWithoutQrHash) return;
+    if (useSpUrl) {
       const generatedUrl = `https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaQRCode.aspx?p=${clean}|2|1|1|`;
       console.log('🔄 [CAMERA MODAL] Chave de 44 dígitos convertida para URL SP:', generatedUrl);
       onScanSuccess(generatedUrl);
@@ -436,18 +489,18 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
               stopStream();
               onClose();
             }}
-            className="p-2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-full hover:bg-rose-100 dark:hover:bg-gray-700 transition"
+            className="min-h-11 min-w-11 p-2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-full hover:bg-rose-100 dark:hover:bg-gray-700 transition"
           >
             <XMarkIcon className="w-6 h-6" />
           </button>
         </div>
 
         {/* Mode Selector (3 options: QR Code, Colar Texto, Chave) */}
-        <div className="grid grid-cols-3 bg-rose-50 dark:bg-gray-900/60 p-1 mx-3 sm:mx-4 mt-3 rounded-2xl border border-rose-100 dark:border-gray-700 gap-1 text-[11px] sm:text-xs">
+        <div className="grid grid-cols-3 bg-rose-50 dark:bg-gray-900/60 p-1 mx-3 sm:mx-4 mt-3 rounded-2xl border border-rose-100 dark:border-gray-700 gap-1 text-xs sm:text-sm">
           <button
             type="button"
             onClick={() => setMode('qrcode')}
-            className={`py-2 px-1 rounded-xl font-bold flex items-center justify-center gap-1 transition ${
+            className={`min-h-11 px-1 rounded-xl font-bold flex items-center justify-center gap-1 transition ${
               mode === 'qrcode'
                 ? 'bg-brand-primary text-white shadow-md'
                 : 'text-brand-light-text dark:text-gray-400 hover:text-brand-text'
@@ -459,7 +512,7 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
           <button
             type="button"
             onClick={() => setMode('pasteText')}
-            className={`py-2 px-1 rounded-xl font-bold flex items-center justify-center gap-1 transition ${
+            className={`min-h-11 px-1 rounded-xl font-bold flex items-center justify-center gap-1 transition ${
               mode === 'pasteText'
                 ? 'bg-brand-primary text-white shadow-md'
                 : 'text-brand-light-text dark:text-gray-400 hover:text-brand-text'
@@ -471,7 +524,7 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
           <button
             type="button"
             onClick={() => setMode('manualKey')}
-            className={`py-2 px-1 rounded-xl font-bold flex items-center justify-center gap-1 transition ${
+            className={`min-h-11 px-1 rounded-xl font-bold flex items-center justify-center gap-1 transition ${
               mode === 'manualKey'
                 ? 'bg-brand-primary text-white shadow-md'
                 : 'text-brand-light-text dark:text-gray-400 hover:text-brand-text'
@@ -507,6 +560,12 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
                 </p>
               </div>
 
+              {pasteTextError && (
+                <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/50 rounded-xl px-3 py-2">
+                  {pasteTextError}
+                </p>
+              )}
+
               <button
                 type="submit"
                 className="w-full py-3.5 px-4 bg-brand-primary hover:bg-rose-600 text-white font-bold text-sm rounded-2xl shadow-lg shadow-rose-500/25 transition flex items-center justify-center gap-2"
@@ -525,11 +584,42 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
                 </label>
                 <textarea
                   value={manualAccessKey}
-                  onChange={(e) => setManualAccessKey(e.target.value)}
+                  onChange={(e) => { setManualAccessKey(e.target.value); setManualKeyError(null); setKeyConfirm(null); }}
                   rows={2}
+                  inputMode="numeric"
+                  maxLength={60}
                   placeholder="Ex: 3526 0807 2203 4000 0177 6502 2000 0272 1517 7208 0348"
                   className="w-full p-3 bg-rose-50/50 dark:bg-gray-700 border border-rose-200 dark:border-gray-600 rounded-2xl text-sm font-mono font-medium focus:ring-2 focus:ring-brand-primary outline-none"
                 />
+                <p className="text-xs text-brand-light-text dark:text-gray-400 mt-1 text-right">
+                  {manualAccessKey.replace(/\D/g, '').length}/44 dígitos
+                </p>
+                {manualKeyError && (
+                  <p role="alert" className="mt-2 text-xs font-semibold text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/50 rounded-xl px-3 py-2">
+                    {manualKeyError}
+                  </p>
+                )}
+                {keyConfirm && (
+                  <div className="mt-3 p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-xl text-xs text-amber-800 dark:text-amber-200 space-y-2">
+                    <p>{keyConfirm.message}</p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={handleConfirmKeyProceed}
+                        className="min-h-11 px-4 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl transition"
+                      >
+                        {keyConfirm.useSpUrl ? 'Tentar mesmo assim' : 'Continuar mesmo assim'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setKeyConfirm(null)}
+                        className="min-h-11 px-4 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-bold rounded-xl transition"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  </div>
+                )}
                 
                 <div className="mt-3 p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-xl text-xs text-amber-800 dark:text-amber-200 space-y-1">
                   <p className="font-bold">💡 Por que a SEFAZ bloqueia consultas automáticas por robô?</p>
@@ -548,8 +638,8 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
                 {(() => {
                   const cleanKey = manualAccessKey.replace(/[\s.-]/g, '');
                   // O link abre o portal da SEFAZ-SP — só faz sentido para
-                  // chave de SP (35) com 44 dígitos (M12).
-                  return cleanKey.length === 44 && cleanKey.startsWith('35') ? (
+                  // chave de SP (35) com 44 dígitos e DV válido (mod-11).
+                  return cleanKey.length === 44 && cleanKey.startsWith('35') && validateAccessKeyMod11(cleanKey) ? (
                     <a
                       href={`https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaPublica.aspx?chaveNFe=${cleanKey}`}
                       target="_blank"
@@ -572,6 +662,39 @@ export const CameraReceiptModal: React.FC<CameraReceiptModalProps> = ({
         ) : (
           /* Camera Feed Viewport */
           <div className="relative p-3 sm:p-4 flex flex-col items-center justify-center flex-1 min-h-[300px] sm:min-h-[360px] bg-gray-950">
+            {isReadingQr && (
+              <div className="w-full max-w-[340px] mb-3 p-3 bg-gray-800 border border-gray-700 rounded-2xl text-xs text-gray-200 flex items-center gap-2">
+                <span className="inline-block w-4 h-4 border-2 border-rose-500 border-t-transparent rounded-full animate-spin" aria-hidden="true" />
+                Lendo QR…
+              </div>
+            )}
+            {photoError && (
+              <p role="alert" className="w-full max-w-[340px] mb-3 p-3 bg-rose-950/60 border border-rose-800 rounded-2xl text-xs text-rose-200">
+                {photoError}
+              </p>
+            )}
+            {aiPendingFile && (
+              <div className="w-full max-w-[340px] mb-3 p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/50 rounded-2xl text-xs text-amber-800 dark:text-amber-200 space-y-2">
+                <p className="font-bold">Não foi possível ler o QR code diretamente na foto.</p>
+                <p>Deseja que a Inteligência Artificial leia todos os dados e itens do cupom nesta foto?</p>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={handleConfirmAiRead}
+                    className="min-h-11 px-4 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl transition"
+                  >
+                    Ler com IA
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAiPendingFile(null)}
+                    className="min-h-11 px-4 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 font-bold rounded-xl transition"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            )}
             {errorMsg ? (
               <div className="text-center p-6 bg-rose-950/40 rounded-2xl border border-rose-800 text-rose-300 max-w-sm">
                 <p className="font-bold text-sm mb-2">Câmera Indisponível</p>

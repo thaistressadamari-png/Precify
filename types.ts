@@ -226,8 +226,8 @@ export interface PriceChangeAlert {
   itemId: string;
   itemName: string;
   itemType: PriceChangeAlertItemType;
-  oldPrice: number; // preço do pacote/cadastro antes da nota
-  newPrice: number; // preço do pacote/cadastro depois da nota
+  oldPrice: number; // preço antes da nota — preço do pacote para ingrediente/embalagem, preço UNITÁRIO para equipamento
+  newPrice: number; // preço depois da nota — preço do pacote para ingrediente/embalagem, preço UNITÁRIO para equipamento
   oldPackageAmount: number;
   newPackageAmount: number;
   oldUnit: string;

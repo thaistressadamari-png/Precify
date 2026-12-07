@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import { ArrowLeftIcon } from './icons/ArrowLeftIcon';
 import { signInWithPopup, signInWithEmailAndPassword, sendPasswordResetEmail } from 'firebase/auth';
-import { auth, googleProvider, db, getConfiguredTrialDays } from './firebase';
+import { auth, googleProvider, db, getConfiguredTrialDays, getGooglePopupErrorMessage } from './firebase';
 import { doc, getDoc, setDoc, Timestamp } from 'firebase/firestore';
 import { GoogleIcon } from './icons/GoogleIcon';
 import { trackEvent } from './utils';
@@ -76,7 +76,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateToLanding, onNav
       const result = await signInWithPopup(auth, googleProvider);
       user = result.user;
     } catch (error: any) {
-      if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
+      const popupError = getGooglePopupErrorMessage(error?.code);
+      if (popupError) {
+        setError(popupError);
+      } else if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
         setError('Login com Google cancelado.');
       } else if (error?.code === 'auth/network-request-failed') {
         setError('Falha de conexão. Verifique sua internet e tente novamente.');
@@ -104,6 +107,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateToLanding, onNav
           trialEndsAt: trialTimestamp,
           hasGivenFeedback: false,
           isSubscribed: false,
+          role: 'user',
         });
       }
     } catch (error: any) {

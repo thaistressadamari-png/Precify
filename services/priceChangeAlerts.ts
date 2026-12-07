@@ -62,13 +62,23 @@ export function buildPriceChangeAlert(input: BuildAlertInput): PriceChangeAlert 
   const oldCatalog = catalogPrice(oldItem, itemType);
   const newCatalog = catalogPrice(newItem, itemType);
 
+  // Equipamento: o preço de cadastro é o TOTAL pago por todas as unidades
+  // (quantidade acumulada), mas o selo de % é calculado sobre o preço
+  // unitário médio. Guardar os preços unitários no alerta para o exibido
+  // bater com o selo (ex.: 5 un R$ 75 + 2× R$ 18 → R$ 15,00 → R$ 15,86,
+  // +5,7%). Ingrediente/embalagem não mudam: preço do pacote.
+  const toUnitPrice = (c: { price: number; amount: number }) =>
+    c.amount > 0 ? c.price / c.amount : c.price;
+  const oldPrice = itemType === 'equipment' ? toUnitPrice(oldCatalog) : oldCatalog.price;
+  const newPrice = itemType === 'equipment' ? toUnitPrice(newCatalog) : newCatalog.price;
+
   return {
     id: `alert-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
     itemId: newItem.id,
     itemName: newItem.name,
     itemType,
-    oldPrice: oldCatalog.price,
-    newPrice: newCatalog.price,
+    oldPrice,
+    newPrice,
     oldPackageAmount: oldCatalog.amount,
     newPackageAmount: newCatalog.amount,
     oldUnit: oldCatalog.unit,
@@ -81,6 +91,21 @@ export function buildPriceChangeAlert(input: BuildAlertInput): PriceChangeAlert 
     dismissed: false,
     createdAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Preço por unidade do pacote de um alerta (ex.: farinha 1 kg R$ 4,69 →
+ * R$ 4,69/kg), a partir dos `packageAmount`s já guardados no alerta. Para
+ * equipamento o preço guardado no alerta JÁ é unitário (ver
+ * buildPriceChangeAlert), então retorna o próprio preço. Retorna null
+ * quando o tamanho do pacote é inválido (amount <= 0).
+ */
+export function alertPricePerPackageUnit(alert: PriceChangeAlert, side: 'old' | 'new'): number | null {
+  const price = side === 'old' ? alert.oldPrice : alert.newPrice;
+  const amount = side === 'old' ? alert.oldPackageAmount : alert.newPackageAmount;
+  if (alert.itemType === 'equipment') return price;
+  if (!(amount > 0)) return null;
+  return price / amount;
 }
 
 export interface BuildAlertsInput {
@@ -166,7 +191,9 @@ export function findAffectedRecipes(
     if (usesItem(filling)) return true;
     return (filling.ingredientSections ?? []).some((section) =>
       (section?.ingredients ?? []).some((ri) => {
-        if (!ri.ingredientId.startsWith('filling-')) return false;
+        // Linha legada/sem vínculo pode não ter ingredientId — guarda
+        // typeof antes do .startsWith para não derrubar o Dashboard.
+        if (typeof ri.ingredientId !== 'string' || !ri.ingredientId.startsWith('filling-')) return false;
         const child = fillings.find((f) => f.id === ri.ingredientId.slice('filling-'.length));
         return child ? fillingIsAffected(child, visited) : false;
       }),
