@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { InvoiceReceipt } from '../types';
 import { XMarkIcon } from './icons/XMarkIcon';
@@ -16,6 +16,15 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
   onClose,
   onDelete
 }) => {
+  // Confirmação de exclusão dentro do próprio app (sem window.confirm,
+  // que é dispensado automaticamente pela automação do navegador).
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+
+  // Volta ao estado normal ao abrir outro cupom.
+  useEffect(() => {
+    setConfirmingDelete(false);
+  }, [receipt?.id]);
+
   if (!receipt) return null;
 
   const formattedDate = new Date(receipt.date + 'T12:00:00').toLocaleDateString('pt-BR', {
@@ -135,27 +144,48 @@ export const ReceiptDetailsModal: React.FC<ReceiptDetailsModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="p-4 sm:p-6 bg-rose-50/50 dark:bg-gray-800/80 border-t border-rose-100 dark:border-gray-700 flex justify-between items-center">
-          {onDelete && (
+        <div className="p-4 sm:p-6 bg-rose-50/50 dark:bg-gray-800/80 border-t border-rose-100 dark:border-gray-700 flex justify-between items-center gap-3">
+          {onDelete && !confirmingDelete && (
             <button
-              onClick={() => {
-                if (window.confirm('Tem certeza que deseja excluir o registro deste cupom fiscal?')) {
-                  onDelete(receipt.id);
-                  onClose();
-                }
-              }}
+              onClick={() => setConfirmingDelete(true)}
               className="px-4 py-2 text-xs font-semibold text-red-600 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-xl transition flex items-center gap-1.5"
             >
               <TrashIcon className="w-4 h-4" />
               Excluir Cupom
             </button>
           )}
-          <button
-            onClick={onClose}
-            className="px-6 py-2.5 bg-brand-primary hover:bg-rose-600 text-white font-semibold rounded-xl transition ml-auto text-xs sm:text-sm"
-          >
-            Fechar
-          </button>
+          {onDelete && confirmingDelete && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-semibold text-red-600 dark:text-red-400">
+                Tem certeza que deseja excluir o registro deste cupom fiscal?
+              </span>
+              <button
+                onClick={() => {
+                  onDelete(receipt.id);
+                  onClose();
+                }}
+                className="px-4 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl transition flex items-center gap-1.5"
+              >
+                <TrashIcon className="w-4 h-4" />
+                Excluir mesmo?
+              </button>
+            </div>
+          )}
+          {confirmingDelete ? (
+            <button
+              onClick={() => setConfirmingDelete(false)}
+              className="px-6 py-2.5 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-brand-text dark:text-gray-200 font-semibold rounded-xl transition ml-auto text-xs sm:text-sm shrink-0"
+            >
+              Cancelar
+            </button>
+          ) : (
+            <button
+              onClick={onClose}
+              className="px-6 py-2.5 bg-brand-primary hover:bg-rose-600 text-white font-semibold rounded-xl transition ml-auto text-xs sm:text-sm"
+            >
+              Fechar
+            </button>
+          )}
         </div>
       </div>
     </div>,
